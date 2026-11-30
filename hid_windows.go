@@ -43,6 +43,8 @@ var (
 	windowsGetPreparsedData    = getPreparsedData
 	windowsFreePreparsedData   = freePreparsedData
 	windowsGetCaps             = getCaps
+	windowsSetFeature          = setFeature
+	windowsGetFeature          = getFeature
 )
 
 func setupDiDestroyDeviceInfoList(deviceInfoSet windows.Handle) error {
@@ -636,6 +638,10 @@ func (d *Device) read(overlapped *windows.Overlapped) ioResult {
 }
 
 func (d *Device) Write(ctx context.Context, p []byte) (n int, err error) {
+	if len(p) == 0 || d.outputReportByteLength == 0 || len(p) > int(d.outputReportByteLength) {
+		return 0, errors.New("invalid HID output report length")
+	}
+
 	buf := make([]byte, d.outputReportByteLength)
 	copy(buf, p)
 
@@ -671,7 +677,11 @@ func (d *Device) Write(ctx context.Context, p []byte) (n int, err error) {
 		return 0, ctx.Err()
 
 	case r := <-result:
-		return r.n, r.err
+		if r.err != nil {
+			return 0, r.err
+		}
+
+		return len(p), nil
 	}
 }
 
@@ -695,11 +705,19 @@ func (d *Device) write(buf []byte, overlapped *windows.Overlapped) ioResult {
 }
 
 func (d *Device) SendFeatureReport(report []byte) error {
+	if len(report) == 0 || d.featureReportByteLength == 0 || len(report) > int(d.featureReportByteLength) {
+		return errors.New("invalid HID feature report length")
+	}
+
 	buffer := make([]byte, d.featureReportByteLength)
 	copy(buffer, report)
 
+	return windowsSetFeature(d.hFile, buffer)
+}
+
+func setFeature(handle windows.Handle, buffer []byte) error {
 	r1, _, err := procHidD_SetFeature.Call(
-		uintptr(d.hFile),
+		uintptr(handle),
 		uintptr(unsafe.Pointer(unsafe.SliceData(buffer))),
 		uintptr(len(buffer)),
 	)
@@ -711,19 +729,31 @@ func (d *Device) SendFeatureReport(report []byte) error {
 }
 
 func (d *Device) GetFeatureReport(report []byte) (int, error) {
+	if len(report) == 0 || d.featureReportByteLength == 0 {
+		return 0, errors.New("invalid HID feature report length")
+	}
+
 	buffer := make([]byte, d.featureReportByteLength)
 	buffer[0] = report[0]
 
-	r1, _, err := procHidD_GetFeature.Call(
-		uintptr(d.hFile),
-		uintptr(unsafe.Pointer(unsafe.SliceData(buffer))),
-		uintptr(len(buffer)),
-	)
-	if r1 == 0 {
+	if err := windowsGetFeature(d.hFile, buffer); err != nil {
 		return 0, err
 	}
 
 	return copy(report, buffer), nil
+}
+
+func getFeature(handle windows.Handle, buffer []byte) error {
+	r1, _, err := procHidD_GetFeature.Call(
+		uintptr(handle),
+		uintptr(unsafe.Pointer(unsafe.SliceData(buffer))),
+		uintptr(len(buffer)),
+	)
+	if r1 == 0 {
+		return err
+	}
+
+	return nil
 }
 
 func (d *Device) Close() error {

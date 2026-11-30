@@ -3,6 +3,8 @@ package hid
 import (
 	"context"
 	"errors"
+	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -150,4 +152,182 @@ func TestReadCancellationCallsCancelIoEx(t *testing.T) {
 	}
 
 	close(release)
+}
+
+func TestWindowsOutputReportLengthAndPadding(t *testing.T) {
+	originalWrite, originalResult := windowsWriteFile, windowsGetOverlappedResult
+
+	t.Cleanup(func() {
+		windowsWriteFile, windowsGetOverlappedResult = originalWrite, originalResult
+	})
+
+	var calls atomic.Int32
+
+	windowsWriteFile = func(_ windows.Handle, p []byte, _ *uint32, _ *windows.Overlapped) error {
+		calls.Add(1)
+
+		if !slices.Equal(p, []byte{0, 1, 0, 0}) {
+			t.Errorf("physical output buffer=%v", p)
+		}
+
+		return windows.ERROR_IO_PENDING
+	}
+	windowsGetOverlappedResult = func(_ windows.Handle, _ *windows.Overlapped, done *uint32, _ bool) error {
+		*done = 4
+
+		return nil
+	}
+
+	device := &Device{hFile: 1, outputReportByteLength: 4}
+
+	for _, report := range [][]byte{nil, {}, {0, 1, 2, 3, 4}} {
+		if n, err := device.Write(t.Context(), report); n != 0 || err == nil {
+			t.Fatalf("Write(%v)=%d, %v", report, n, err)
+		}
+	}
+
+	device.outputReportByteLength = 0
+	if n, err := device.Write(t.Context(), []byte{0, 1}); n != 0 || err == nil {
+		t.Fatalf("unavailable output Write()=%d, %v", n, err)
+	}
+
+	if calls.Load() != 0 {
+		t.Fatalf("invalid output made %d native calls", calls.Load())
+	}
+
+	device.outputReportByteLength = 4
+	for range 2 {
+		if n, err := device.Write(t.Context(), []byte{0, 1}); n != 2 || err != nil {
+			t.Fatalf("short Write()=%d, %v", n, err)
+		}
+	}
+
+	if calls.Load() != 2 {
+		t.Fatalf("session did not remain usable: native writes=%d", calls.Load())
+	}
+
+	windowsGetOverlappedResult = func(_ windows.Handle, _ *windows.Overlapped, done *uint32, _ bool) error {
+		*done = 3
+
+		return nil
+	}
+
+	if _, err := device.Write(t.Context(), []byte{0, 1}); err == nil {
+		t.Fatal("incomplete physical write accepted")
+	}
+}
+
+func TestWindowsFeatureReportRejectsInvalidLength(t *testing.T) {
+	original := windowsSetFeature
+
+	t.Cleanup(func() { windowsSetFeature = original })
+
+	calls := 0
+	windowsSetFeature = func(_ windows.Handle, p []byte) error {
+		calls++
+
+		if !slices.Equal(p, []byte{0, 1, 0, 0}) {
+			t.Errorf("physical feature buffer=%v", p)
+		}
+
+		return nil
+	}
+
+	device := &Device{hFile: 1, featureReportByteLength: 4}
+
+	for _, report := range [][]byte{nil, {}, {0, 1, 2, 3, 4}} {
+		if err := device.SendFeatureReport(report); err == nil {
+			t.Fatalf("SendFeatureReport(%v) succeeded", report)
+		}
+	}
+
+	device.featureReportByteLength = 0
+	if err := device.SendFeatureReport([]byte{0, 1}); err == nil {
+		t.Fatal("unavailable feature report accepted")
+	}
+
+	if calls != 0 {
+		t.Fatalf("invalid feature report made %d native calls", calls)
+	}
+
+	device.featureReportByteLength = 4
+	for range 2 {
+		if err := device.SendFeatureReport([]byte{0, 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if calls != 2 {
+		t.Fatalf("session did not remain usable: feature writes=%d", calls)
+	}
+}
+
+func TestWindowsGetFeatureReportLengthAndData(t *testing.T) {
+	original := windowsGetFeature
+
+	t.Cleanup(func() { windowsGetFeature = original })
+
+	calls := 0
+
+	var reportID byte
+
+	var nativeErr error
+
+	windowsGetFeature = func(handle windows.Handle, buffer []byte) error {
+		calls++
+
+		if handle != 1 || len(buffer) != 4 || buffer[0] != reportID {
+			t.Fatalf("native request: handle=%d buffer=%v", handle, buffer)
+		}
+
+		copy(buffer, []byte{reportID, 0x10, 0x20, 0x30})
+
+		return nativeErr
+	}
+
+	device := &Device{hFile: 1, featureReportByteLength: 4}
+
+	for _, report := range [][]byte{nil, {}} {
+		if n, err := device.GetFeatureReport(report); n != 0 || err == nil {
+			t.Fatalf("GetFeatureReport(%v)=%d, %v", report, n, err)
+		}
+	}
+
+	device.featureReportByteLength = 0
+	if n, err := device.GetFeatureReport([]byte{0, 1}); n != 0 || err == nil {
+		t.Fatalf("missing feature capacity: n=%d err=%v", n, err)
+	}
+
+	if calls != 0 {
+		t.Fatalf("invalid requests made %d native calls", calls)
+	}
+
+	device.featureReportByteLength = 4
+	for _, id := range []byte{0, 5} {
+		reportID = id
+
+		for _, size := range []int{1, 2, 4, 6} {
+			report := make([]byte, size)
+			report[0] = id
+
+			want := make([]byte, size)
+			copy(want, []byte{id, 0x10, 0x20, 0x30})
+
+			n, err := device.GetFeatureReport(report)
+			if n != min(size, 4) || err != nil || !slices.Equal(report, want) {
+				t.Fatalf("ID=%d size=%d: n=%d err=%v report=%v want=%v", id, size, n, err, report, want)
+			}
+		}
+	}
+
+	nativeErr = windows.ERROR_GEN_FAILURE
+	report := []byte{reportID, 0, 0}
+
+	if n, err := device.GetFeatureReport(report); n != 0 || !errors.Is(err, nativeErr) || !slices.Equal(report, []byte{reportID, 0, 0}) {
+		t.Fatalf("native error: n=%d err=%v report=%v", n, err, report)
+	}
+
+	if calls != 9 {
+		t.Fatalf("native calls=%d, want 9", calls)
+	}
 }
