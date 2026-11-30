@@ -173,16 +173,17 @@ func OpenPath(path string) (*Device, error) {
 		}
 
 		d := &Device{
-			device:                 ioHIDDeviceRef(cfRetain(cfTypeRef(device))),
-			inputReportByteLength:  intProperty(device, "MaxInputReportSize"),
-			outputReportByteLength: intProperty(device, "MaxOutputReportSize"),
-			reports:                make(chan []byte, 16),
-			ready:                  make(chan struct{}),
-			stopped:                make(chan struct{}),
-			closing:                make(chan struct{}),
-			removed:                make(chan struct{}),
-			writes:                 make(chan darwinWriteRequest),
-			writeStopped:           make(chan struct{}),
+			device:                  ioHIDDeviceRef(cfRetain(cfTypeRef(device))),
+			inputReportByteLength:   intProperty(device, "MaxInputReportSize"),
+			outputReportByteLength:  intProperty(device, "MaxOutputReportSize"),
+			featureReportByteLength: intProperty(device, "MaxFeatureReportSize"),
+			reports:                 make(chan []byte, 16),
+			ready:                   make(chan struct{}),
+			stopped:                 make(chan struct{}),
+			closing:                 make(chan struct{}),
+			removed:                 make(chan struct{}),
+			writes:                  make(chan darwinWriteRequest),
+			writeStopped:            make(chan struct{}),
 		}
 		if d.inputReportByteLength <= 0 {
 			d.inputReportByteLength = 64
@@ -324,6 +325,9 @@ func (d *Device) runWrites() {
 
 func (d *Device) SendFeatureReport(report []byte) error {
 	reportID, data := prepareIOHIDReport(report)
+	if len(data) == 0 || d.featureReportByteLength <= 0 || len(data) > d.featureReportByteLength {
+		return errors.New("invalid HID feature report length")
+	}
 
 	ret := ioHIDDeviceSetReport(
 		d.device,
@@ -341,6 +345,10 @@ func (d *Device) SendFeatureReport(report []byte) error {
 
 func (d *Device) GetFeatureReport(report []byte) (int, error) {
 	reportID, data := prepareIOHIDReport(report)
+	if len(data) == 0 {
+		return 0, errors.New("invalid HID feature report length")
+	}
+
 	length := cfIndex(len(data))
 
 	ret := ioHIDDeviceGetReport(
