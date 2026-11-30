@@ -40,11 +40,12 @@ type (
 )
 
 type Device struct {
-	device                 ioHIDDeviceRef
-	inputReportByteLength  int
-	outputReportByteLength int
-	inputReportBuffer      []byte
-	inputReportBufferPin   runtime.Pinner
+	device                  ioHIDDeviceRef
+	inputReportByteLength   int
+	outputReportByteLength  int
+	featureReportByteLength int
+	inputReportBuffer       []byte
+	inputReportBufferPin    runtime.Pinner
 
 	reports      chan []byte
 	ready        chan struct{}

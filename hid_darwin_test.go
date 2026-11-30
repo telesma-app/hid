@@ -199,7 +199,7 @@ func TestDeviceSendFeatureReportFormatsReportID(t *testing.T) {
 		return kIOReturnSuccess
 	}
 
-	device := &Device{device: 0x1234}
+	device := &Device{device: 0x1234, featureReportByteLength: 4}
 	tests := []struct {
 		name       string
 		report     []byte
@@ -605,4 +605,74 @@ func newDarwinWriteTestDevice(t *testing.T) *Device {
 	})
 
 	return device
+}
+
+func TestDeviceSendFeatureReportCapacity(t *testing.T) {
+	original := ioHIDDeviceSetReport
+
+	t.Cleanup(func() { ioHIDDeviceSetReport = original })
+
+	calls := 0
+
+	var wantID cfIndex
+
+	var wantData []byte
+
+	ioHIDDeviceSetReport = func(_ ioHIDDeviceRef, reportType ioHIDReportType, id cfIndex, data []byte, length cfIndex) ioReturn {
+		calls++
+
+		if reportType != kIOHIDReportTypeFeature || id != wantID || !slices.Equal(data, wantData) || int(length) != len(wantData) {
+			t.Fatalf("native feature request: type=%d id=%d data=%v length=%d", reportType, id, data, length)
+		}
+
+		return kIOReturnSuccess
+	}
+
+	for _, capacity := range []int{-1, 0, 3} {
+		device := &Device{featureReportByteLength: capacity}
+
+		for _, report := range [][]byte{nil, {}, {0}, {0, 1, 2, 3, 4}, {5, 1, 2, 3}} {
+			if err := device.SendFeatureReport(report); err == nil {
+				t.Fatalf("capacity=%d accepted %v", capacity, report)
+			}
+		}
+	}
+
+	if calls != 0 {
+		t.Fatalf("invalid reports made %d native calls", calls)
+	}
+
+	device := &Device{featureReportByteLength: 3}
+
+	for _, report := range [][]byte{{0, 1}, {0, 1, 2, 3}, {5, 1}, {5, 1, 2}} {
+		wantID, wantData = prepareIOHIDReport(report)
+
+		if err := device.SendFeatureReport(report); err != nil {
+			t.Fatalf("valid report %v: %v", report, err)
+		}
+	}
+
+	if calls != 4 {
+		t.Fatalf("valid reports made %d native calls, want 4", calls)
+	}
+}
+
+func TestDeviceGetFeatureReportRejectsEmptyData(t *testing.T) {
+	original := ioHIDDeviceGetReport
+
+	t.Cleanup(func() { ioHIDDeviceGetReport = original })
+
+	ioHIDDeviceGetReport = func(ioHIDDeviceRef, ioHIDReportType, cfIndex, []byte, *cfIndex) ioReturn {
+		t.Fatal("empty request reached native API")
+
+		return kIOReturnSuccess
+	}
+
+	device := &Device{}
+
+	for _, report := range [][]byte{nil, {}, {0}} {
+		if n, err := device.GetFeatureReport(report); n != 0 || err == nil {
+			t.Fatalf("GetFeatureReport(%v)=%d, %v", report, n, err)
+		}
+	}
 }
