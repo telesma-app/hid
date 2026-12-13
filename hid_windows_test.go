@@ -1,6 +1,7 @@
 package hid
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"testing"
@@ -93,6 +94,47 @@ func TestGetHidGuid(t *testing.T) {
 
 	if *guid == (windows.GUID{}) {
 		t.Fatal("getHidGuid returned an empty GUID")
+	}
+}
+
+func TestReadRespectsTransferredLength(t *testing.T) {
+	originalRead, originalResult := windowsReadFile, windowsGetOverlappedResult
+	t.Cleanup(func() {
+		windowsReadFile, windowsGetOverlappedResult = originalRead, originalResult
+	})
+
+	for _, tc := range []struct {
+		name         string
+		report, want []byte
+	}{
+		{"short unnumbered", []byte{0, 1, 2}, []byte{1, 2}},
+		{"short numbered", []byte{3, 4}, []byte{3, 4}},
+		{"full unnumbered", []byte{0, 1, 2, 3, 4}, []byte{1, 2, 3, 4}},
+		{"full numbered", []byte{3, 4, 5, 6, 7}, []byte{3, 4, 5, 6, 7}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			windowsReadFile = func(_ windows.Handle, buf []byte, _ *uint32, ov *windows.Overlapped) error {
+				copy(buf, tc.report)
+				if err := windows.SetEvent(ov.HEvent); err != nil {
+					return err
+				}
+				return windows.ERROR_IO_PENDING
+			}
+			windowsGetOverlappedResult = func(_ windows.Handle, _ *windows.Overlapped, done *uint32, _ bool) error {
+				*done = uint32(len(tc.report))
+				return nil
+			}
+
+			device := &Device{hFile: 1, inputReportByteLength: 5, readTimeout: 1000}
+			buf := bytes.Repeat([]byte{0xcc}, 6)
+			n, err := device.Read(context.Background(), buf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n != len(tc.want) || !bytes.Equal(buf[:n], tc.want) || buf[n] != 0xcc {
+				t.Fatalf("read %d bytes into %x, want %x and untouched trailing bytes", n, buf, tc.want)
+			}
+		})
 	}
 }
 

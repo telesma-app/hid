@@ -627,6 +627,9 @@ func (d *Device) read(overlapped *windows.Overlapped) ioResult {
 		return ioResult{err: errors.New("no data received")}
 	}
 
+	// InputReportByteLength is the maximum size, not the number of bytes read.
+	buf = buf[:done]
+
 	// Remove report ID
 	if buf[0] == 0 {
 		buf = buf[1:]
