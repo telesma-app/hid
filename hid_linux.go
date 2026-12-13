@@ -3,6 +3,7 @@ package hid
 import (
 	"context"
 	"errors"
+	"io"
 	"iter"
 	"os"
 	"path/filepath"
@@ -106,19 +107,38 @@ func (d *Device) Write(ctx context.Context, b []byte) (int, error) {
 	return result.n, result.err
 }
 
-func (d *Device) SendFeatureReport(report []byte) error {
-	_, _, errno := unix.Syscall(
-		unix.SYS_IOCTL,
-		d.file.Fd(),
-		hidIOCFeature(0x06, len(report)),
-		uintptr(unsafe.Pointer(unsafe.SliceData(report))),
-	)
+var linuxSetFeature = setFeature
 
-	if errno != 0 {
-		return errno
+func (d *Device) SendFeatureReport(report []byte) error {
+	if len(report) == 0 {
+		return errors.New("invalid HID feature report length")
+	}
+
+	n, err := linuxSetFeature(int(d.file.Fd()), report)
+	if err != nil {
+		return err
+	}
+
+	// hidraw counts the report ID, including the synthetic zero for unnumbered reports.
+	if n != uintptr(len(report)) {
+		return io.ErrShortWrite
 	}
 
 	return nil
+}
+
+func setFeature(fd int, report []byte) (uintptr, error) {
+	n, _, errno := unix.Syscall(
+		unix.SYS_IOCTL,
+		uintptr(fd),
+		hidIOCFeature(0x06, len(report)),
+		uintptr(unsafe.Pointer(unsafe.SliceData(report))),
+	)
+	if errno != 0 {
+		return 0, errno
+	}
+
+	return n, nil
 }
 
 func (d *Device) GetFeatureReport(report []byte) (int, error) {
