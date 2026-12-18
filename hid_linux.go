@@ -6,6 +6,7 @@ import (
 	"iter"
 	"os"
 	"path/filepath"
+	"runtime"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -79,6 +80,7 @@ func OpenPath(path string) (*Device, error) {
 func (d *Device) Read(ctx context.Context, b []byte) (int, error) {
 	d.readMu.Lock()
 	defer d.readMu.Unlock()
+	defer runtime.KeepAlive(d.file)
 
 	fd := int(d.file.Fd())
 	for {
@@ -87,7 +89,7 @@ func (d *Device) Read(ctx context.Context, b []byte) (int, error) {
 		}
 
 		n, err := unix.Read(fd, b)
-		if errors.Is(err, unix.EAGAIN) {
+		if errors.Is(err, unix.EINTR) || errors.Is(err, unix.EAGAIN) {
 			continue
 		}
 
@@ -98,12 +100,29 @@ func (d *Device) Read(ctx context.Context, b []byte) (int, error) {
 func (d *Device) Write(ctx context.Context, b []byte) (int, error) {
 	buf := append([]byte(nil), b...)
 	result := runIO(ctx, &d.writeMu, func() ioResult {
-		n, err := d.file.Write(buf)
+		defer runtime.KeepAlive(d.file)
+		n, err := writeLinux(ctx, int(d.file.Fd()), buf)
 
 		return ioResult{n: n, err: err}
 	})
 
 	return result.n, result.err
+}
+
+func writeLinux(ctx context.Context, fd int, buf []byte) (int, error) {
+	for {
+		n, err := unix.Write(fd, buf)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if errors.Is(err, unix.EAGAIN) {
+			if err := waitLinuxWritable(ctx, fd); err != nil {
+				return 0, err
+			}
+			continue
+		}
+		return n, err
+	}
 }
 
 func (d *Device) SendFeatureReport(report []byte) error {

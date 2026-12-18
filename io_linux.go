@@ -13,9 +13,17 @@ import (
 const linuxPollTimeout = 50
 
 func waitLinuxReadable(ctx context.Context, fd int) error {
+	return waitLinuxFD(ctx, fd, unix.POLLIN)
+}
+
+func waitLinuxWritable(ctx context.Context, fd int) error {
+	return waitLinuxFD(ctx, fd, unix.POLLOUT)
+}
+
+func waitLinuxFD(ctx context.Context, fd int, events int16) error {
 	pollFDs := []unix.PollFd{{
 		Fd:     int32(fd),
-		Events: unix.POLLIN,
+		Events: events,
 	}}
 
 	for {
