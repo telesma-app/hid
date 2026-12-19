@@ -639,6 +639,10 @@ func (d *Device) read(overlapped *windows.Overlapped) ioResult {
 }
 
 func (d *Device) Write(ctx context.Context, p []byte) (n int, err error) {
+	if len(p) > int(d.outputReportByteLength) {
+		return 0, ErrReportTooLarge
+	}
+
 	buf := make([]byte, d.outputReportByteLength)
 	copy(buf, p)
 
@@ -674,7 +678,12 @@ func (d *Device) Write(ctx context.Context, p []byte) (n int, err error) {
 		return 0, ctx.Err()
 
 	case r := <-result:
-		return r.n, r.err
+		if r.err != nil {
+			return 0, r.err
+		}
+
+		// The native write is padded, so report the caller's byte count.
+		return len(p), nil
 	}
 }
 
@@ -698,6 +707,14 @@ func (d *Device) write(buf []byte, overlapped *windows.Overlapped) ioResult {
 }
 
 func (d *Device) SendFeatureReport(report []byte) error {
+	if d.featureReportByteLength == 0 {
+		return ErrNoFeatureReports
+	}
+
+	if len(report) > int(d.featureReportByteLength) {
+		return ErrReportTooLarge
+	}
+
 	buffer := make([]byte, d.featureReportByteLength)
 	copy(buffer, report)
 
@@ -714,6 +731,14 @@ func (d *Device) SendFeatureReport(report []byte) error {
 }
 
 func (d *Device) GetFeatureReport(report []byte) (int, error) {
+	if len(report) == 0 {
+		return 0, ErrEmptyFeatureReport
+	}
+
+	if d.featureReportByteLength == 0 {
+		return 0, ErrNoFeatureReports
+	}
+
 	buffer := make([]byte, d.featureReportByteLength)
 	buffer[0] = report[0]
 

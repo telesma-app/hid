@@ -188,9 +188,8 @@ func OpenPath(path string) (*Device, error) {
 			d.inputReportByteLength = 64
 		}
 
-		if d.outputReportByteLength <= 0 {
-			d.outputReportByteLength = 64
-		}
+		// Zero means IOKit reported no size: output reports are sent as given.
+		d.outputReportByteLength = max(d.outputReportByteLength, 0)
 
 		d.inputReportBuffer = make([]byte, d.inputReportByteLength)
 		d.inputReportBufferPin.Pin(unsafe.SliceData(d.inputReportBuffer))
@@ -250,6 +249,9 @@ func (d *Device) Write(ctx context.Context, p []byte) (int, error) {
 	}
 
 	reportID, report := prepareOutputReport(p, d.outputReportByteLength)
+	if d.outputReportByteLength > 0 && len(report) > d.outputReportByteLength {
+		return 0, ErrReportTooLarge
+	}
 
 	request := darwinWriteRequest{
 		reportID: reportID,
@@ -324,6 +326,9 @@ func (d *Device) runWrites() {
 
 func (d *Device) SendFeatureReport(report []byte) error {
 	reportID, data := prepareIOHIDReport(report)
+	if len(data) == 0 {
+		return ErrEmptyFeatureReport
+	}
 
 	ret := ioHIDDeviceSetReport(
 		d.device,
@@ -341,6 +346,10 @@ func (d *Device) SendFeatureReport(report []byte) error {
 
 func (d *Device) GetFeatureReport(report []byte) (int, error) {
 	reportID, data := prepareIOHIDReport(report)
+	if len(data) == 0 {
+		return 0, ErrEmptyFeatureReport
+	}
+
 	length := cfIndex(len(data))
 
 	ret := ioHIDDeviceGetReport(
@@ -377,7 +386,7 @@ func prepareIOHIDReport(report []byte) (cfIndex, []byte) {
 
 func prepareOutputReport(p []byte, reportByteLength int) (cfIndex, []byte) {
 	reportID, input := prepareIOHIDReport(p)
-	report := make([]byte, reportByteLength)
+	report := make([]byte, max(reportByteLength, len(input)))
 	copy(report, input)
 
 	return reportID, report
