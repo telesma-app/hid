@@ -674,7 +674,13 @@ func (d *Device) Write(ctx context.Context, p []byte) (n int, err error) {
 		return 0, ctx.Err()
 
 	case r := <-result:
-		return r.n, r.err
+		if r.err != nil {
+			return 0, r.err
+		}
+
+		// The native write is padded to OutputReportByteLength; report the
+		// caller's byte count as io.Writer requires.
+		return len(p), nil
 	}
 }
 
@@ -714,6 +720,14 @@ func (d *Device) SendFeatureReport(report []byte) error {
 }
 
 func (d *Device) GetFeatureReport(report []byte) (int, error) {
+	if len(report) == 0 {
+		return 0, ErrEmptyFeatureReport
+	}
+
+	if d.featureReportByteLength == 0 {
+		return 0, ErrNoFeatureReports
+	}
+
 	buffer := make([]byte, d.featureReportByteLength)
 	buffer[0] = report[0]
 

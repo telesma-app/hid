@@ -193,3 +193,105 @@ func TestReadCancellationCallsCancelIoEx(t *testing.T) {
 
 	close(release)
 }
+
+func TestWriteReturnsCallerByteCount(t *testing.T) {
+	originalWrite, originalResult := windowsWriteFile, windowsGetOverlappedResult
+
+	t.Cleanup(func() {
+		windowsWriteFile, windowsGetOverlappedResult = originalWrite, originalResult
+	})
+
+	var written []byte
+
+	windowsWriteFile = func(_ windows.Handle, buf []byte, _ *uint32, _ *windows.Overlapped) error {
+		written = append([]byte(nil), buf...)
+
+		return windows.ERROR_IO_PENDING
+	}
+	windowsGetOverlappedResult = func(_ windows.Handle, _ *windows.Overlapped, done *uint32, _ bool) error {
+		*done = uint32(len(written))
+
+		return nil
+	}
+
+	device := &Device{hFile: 1, outputReportByteLength: 4}
+
+	n, err := device.Write(t.Context(), []byte{0, 1})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if got, want := n, 2; got != want {
+		t.Errorf("got %d bytes, want %d", got, want)
+	}
+
+	if got, want := written, []byte{0, 1, 0, 0}; !bytes.Equal(got, want) {
+		t.Errorf("got native buffer %v, want %v", got, want)
+	}
+}
+
+func TestWriteFailureReturnsZeroBytes(t *testing.T) {
+	originalWrite := windowsWriteFile
+
+	t.Cleanup(func() {
+		windowsWriteFile = originalWrite
+	})
+
+	windowsWriteFile = func(windows.Handle, []byte, *uint32, *windows.Overlapped) error {
+		return windows.ERROR_GEN_FAILURE
+	}
+
+	device := &Device{hFile: 1, outputReportByteLength: 4}
+
+	n, err := device.Write(t.Context(), []byte{0, 1})
+	if err, target := err, windows.ERROR_GEN_FAILURE; !errors.Is(err, target) {
+		t.Fatalf("got error %v, want errors.Is(error, %#v)", err, target)
+	}
+
+	if got, want := n, 0; got != want {
+		t.Errorf("got %d bytes, want %d", got, want)
+	}
+}
+
+func TestGetFeatureReportRejectsUnusableBuffer(t *testing.T) {
+	tests := []struct {
+		name          string
+		featureLength uint16
+		report        []byte
+		want          error
+	}{
+		{
+			name:          "nil report",
+			featureLength: 4,
+			report:        nil,
+			want:          ErrEmptyFeatureReport,
+		},
+		{
+			name:          "empty report",
+			featureLength: 4,
+			report:        []byte{},
+			want:          ErrEmptyFeatureReport,
+		},
+		{
+			name:          "device without feature reports",
+			featureLength: 0,
+			report:        []byte{0, 0},
+			want:          ErrNoFeatureReports,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			device := &Device{hFile: 1, featureReportByteLength: tt.featureLength}
+
+			n, err := device.GetFeatureReport(tt.report)
+			if err, target := err, tt.want; !errors.Is(err, target) {
+				t.Fatalf("got error %v, want errors.Is(error, %#v)", err, target)
+			}
+
+			if got, want := n, 0; got != want {
+				t.Errorf("got %d bytes, want %d", got, want)
+			}
+		})
+	}
+}
