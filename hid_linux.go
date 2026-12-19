@@ -87,7 +87,7 @@ func (d *Device) Read(ctx context.Context, b []byte) (int, error) {
 		}
 
 		n, err := unix.Read(fd, b)
-		if errors.Is(err, unix.EAGAIN) {
+		if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EINTR) {
 			continue
 		}
 

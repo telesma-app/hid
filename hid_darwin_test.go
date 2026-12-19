@@ -142,22 +142,22 @@ func TestDeviceWriteFormatsReportID(t *testing.T) {
 			wantReport: []byte{1, 2, 0, 0},
 		},
 		{
-			name:       "long unnumbered report is truncated",
+			name:       "long unnumbered report is kept whole",
 			input:      []byte{0, 1, 2, 3, 4, 5},
 			wantID:     0,
-			wantReport: []byte{1, 2, 3, 4},
+			wantReport: []byte{1, 2, 3, 4, 5},
 		},
 		{
-			name:       "long numbered report is truncated",
+			name:       "long numbered report is kept whole",
 			input:      []byte{5, 1, 2, 3, 4},
 			wantID:     5,
-			wantReport: []byte{5, 1, 2, 3},
+			wantReport: []byte{5, 1, 2, 3, 4},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			gotID, gotReport := prepareOutputReport(tt.input, len(tt.wantReport))
+			gotID, gotReport := prepareOutputReport(tt.input, 4)
 
 			if gotID != tt.wantID {
 				t.Errorf("report ID = %d, want %d", gotID, tt.wantID)
@@ -385,7 +385,7 @@ func TestDeviceWriteWorker(t *testing.T) {
 	for _, report := range [][]byte{
 		{0, 1, 2, 3},
 		{5, 4, 3, 2},
-		{0, 6, 7, 8, 9, 10},
+		{0, 6, 7, 8, 9},
 	} {
 		n, err := device.Write(context.Background(), report)
 		if err != nil {
@@ -605,4 +605,135 @@ func newDarwinWriteTestDevice(t *testing.T) *Device {
 	})
 
 	return device
+}
+
+func TestDeviceFeatureReportsRejectEmptyData(t *testing.T) {
+	originalSet, originalGet := ioHIDDeviceSetReport, ioHIDDeviceGetReport
+
+	t.Cleanup(func() {
+		ioHIDDeviceSetReport, ioHIDDeviceGetReport = originalSet, originalGet
+	})
+
+	ioHIDDeviceSetReport = func(ioHIDDeviceRef, ioHIDReportType, cfIndex, []byte, cfIndex) ioReturn {
+		t.Error("empty report reached IOHIDDeviceSetReport")
+
+		return kIOReturnSuccess
+	}
+	ioHIDDeviceGetReport = func(ioHIDDeviceRef, ioHIDReportType, cfIndex, []byte, *cfIndex) ioReturn {
+		t.Error("empty report reached IOHIDDeviceGetReport")
+
+		return kIOReturnSuccess
+	}
+
+	device := &Device{device: 0x1234}
+	tests := []struct {
+		name   string
+		report []byte
+	}{
+		{
+			name:   "nil report",
+			report: nil,
+		},
+		{
+			name:   "empty report",
+			report: []byte{},
+		},
+		{
+			name:   "unnumbered report without data",
+			report: []byte{0},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := device.SendFeatureReport(tt.report)
+			if err, target := err, ErrEmptyFeatureReport; !errors.Is(err, target) {
+				t.Errorf("got error %v, want errors.Is(error, %#v)", err, target)
+			}
+
+			n, err := device.GetFeatureReport(tt.report)
+			if err, target := err, ErrEmptyFeatureReport; !errors.Is(err, target) {
+				t.Errorf("got error %v, want errors.Is(error, %#v)", err, target)
+			}
+
+			if got, want := n, 0; got != want {
+				t.Errorf("got %d bytes, want %d", got, want)
+			}
+		})
+	}
+}
+
+func TestDeviceWriteRejectsOversizedReport(t *testing.T) {
+	original := ioHIDDeviceSetReport
+
+	t.Cleanup(func() {
+		ioHIDDeviceSetReport = original
+	})
+
+	ioHIDDeviceSetReport = func(ioHIDDeviceRef, ioHIDReportType, cfIndex, []byte, cfIndex) ioReturn {
+		t.Error("oversized report reached IOHIDDeviceSetReport")
+
+		return kIOReturnSuccess
+	}
+
+	device := newDarwinWriteTestDevice(t)
+	tests := []struct {
+		name   string
+		report []byte
+	}{
+		{
+			name:   "unnumbered report",
+			report: []byte{0, 1, 2, 3, 4, 5},
+		},
+		{
+			name:   "numbered report",
+			report: []byte{5, 1, 2, 3, 4},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			n, err := device.Write(t.Context(), tt.report)
+			if err, target := err, ErrReportTooLarge; !errors.Is(err, target) {
+				t.Fatalf("got error %v, want errors.Is(error, %#v)", err, target)
+			}
+
+			if got, want := n, 0; got != want {
+				t.Errorf("got %d bytes, want %d", got, want)
+			}
+		})
+	}
+}
+
+func TestDeviceWriteKeepsLongReportWhenLengthAssumed(t *testing.T) {
+	original := ioHIDDeviceSetReport
+
+	t.Cleanup(func() {
+		ioHIDDeviceSetReport = original
+	})
+
+	calls := make(chan []byte, 1)
+	ioHIDDeviceSetReport = func(_ ioHIDDeviceRef, _ ioHIDReportType, _ cfIndex, data []byte, _ cfIndex) ioReturn {
+		calls <- data
+
+		return kIOReturnSuccess
+	}
+
+	device := newDarwinWriteTestDevice(t)
+	device.outputReportLengthAssumed = true
+
+	report := []byte{0, 1, 2, 3, 4, 5}
+
+	n, err := device.Write(t.Context(), report)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if got, want := n, len(report); got != want {
+		t.Errorf("got %d bytes, want %d", got, want)
+	}
+
+	if got, want := <-calls, []byte{1, 2, 3, 4, 5}; !slices.Equal(got, want) {
+		t.Errorf("got native report %v, want %v", got, want)
+	}
 }

@@ -43,8 +43,11 @@ type Device struct {
 	device                 ioHIDDeviceRef
 	inputReportByteLength  int
 	outputReportByteLength int
-	inputReportBuffer      []byte
-	inputReportBufferPin   runtime.Pinner
+	// outputReportLengthAssumed marks the fallback used when IOKit reports no
+	// output report size; a guessed length is never enforced.
+	outputReportLengthAssumed bool
+	inputReportBuffer         []byte
+	inputReportBufferPin      runtime.Pinner
 
 	reports      chan []byte
 	ready        chan struct{}
