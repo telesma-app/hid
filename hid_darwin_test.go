@@ -606,3 +606,59 @@ func newDarwinWriteTestDevice(t *testing.T) *Device {
 
 	return device
 }
+
+func TestDeviceFeatureReportsRejectEmptyData(t *testing.T) {
+	originalSet, originalGet := ioHIDDeviceSetReport, ioHIDDeviceGetReport
+
+	t.Cleanup(func() {
+		ioHIDDeviceSetReport, ioHIDDeviceGetReport = originalSet, originalGet
+	})
+
+	ioHIDDeviceSetReport = func(ioHIDDeviceRef, ioHIDReportType, cfIndex, []byte, cfIndex) ioReturn {
+		t.Error("empty report reached IOHIDDeviceSetReport")
+
+		return kIOReturnSuccess
+	}
+	ioHIDDeviceGetReport = func(ioHIDDeviceRef, ioHIDReportType, cfIndex, []byte, *cfIndex) ioReturn {
+		t.Error("empty report reached IOHIDDeviceGetReport")
+
+		return kIOReturnSuccess
+	}
+
+	device := &Device{device: 0x1234}
+	tests := []struct {
+		name   string
+		report []byte
+	}{
+		{
+			name:   "nil report",
+			report: nil,
+		},
+		{
+			name:   "empty report",
+			report: []byte{},
+		},
+		{
+			name:   "unnumbered report without data",
+			report: []byte{0},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := device.SendFeatureReport(tt.report)
+			if err, target := err, ErrEmptyFeatureReport; !errors.Is(err, target) {
+				t.Errorf("got error %v, want errors.Is(error, %#v)", err, target)
+			}
+
+			n, err := device.GetFeatureReport(tt.report)
+			if err, target := err, ErrEmptyFeatureReport; !errors.Is(err, target) {
+				t.Errorf("got error %v, want errors.Is(error, %#v)", err, target)
+			}
+
+			if got, want := n, 0; got != want {
+				t.Errorf("got %d bytes, want %d", got, want)
+			}
+		})
+	}
+}

@@ -324,6 +324,9 @@ func (d *Device) runWrites() {
 
 func (d *Device) SendFeatureReport(report []byte) error {
 	reportID, data := prepareIOHIDReport(report)
+	if len(data) == 0 {
+		return ErrEmptyFeatureReport
+	}
 
 	ret := ioHIDDeviceSetReport(
 		d.device,
@@ -341,6 +344,10 @@ func (d *Device) SendFeatureReport(report []byte) error {
 
 func (d *Device) GetFeatureReport(report []byte) (int, error) {
 	reportID, data := prepareIOHIDReport(report)
+	if len(data) == 0 {
+		return 0, ErrEmptyFeatureReport
+	}
+
 	length := cfIndex(len(data))
 
 	ret := ioHIDDeviceGetReport(
