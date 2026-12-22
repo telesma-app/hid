@@ -122,6 +122,50 @@ func TestSysfsIDFailurePreservesOtherObservations(t *testing.T) {
 	}
 }
 
+func TestSysfsUsageIsTopLevelCollectionUsage(t *testing.T) {
+	for name, tc := range map[string]struct {
+		descriptor string
+		usagePage  uint16
+		usage      uint16
+	}{
+		"explicit zero usage": {
+			// Usage Page 0xFFEF, Usage 0, Collection(Application), Usage 1, Input, End.
+			descriptor: "\x06\xef\xff\x09\x00\xa1\x01\x09\x01\x15\x00\x26\xff\x00\x75\x08\x95\x40\x81\x02\xc0",
+			usagePage:  0xffef,
+			usage:      0,
+		},
+		"no usage before collection": {
+			descriptor: "\x06\xef\xff\xa1\x01\x09\x01\x75\x08\x95\x40\x81\x02\xc0",
+			usagePage:  0xffef,
+			usage:      0,
+		},
+		"usage page changed inside collection": {
+			descriptor: "\x06\xd0\xf1\x09\x01\xa1\x01\x05\x01\x09\x02\x75\x08\x95\x40\x81\x02\xc0",
+			usagePage:  0xf1d0,
+			usage:      1,
+		},
+		"first of several usages": {
+			descriptor: "\x06\xef\xff\x09\x00\x09\x02\xa1\x01\xc0",
+			usagePage:  0xffef,
+			usage:      0,
+		},
+		"second top-level collection ignored": {
+			descriptor: "\x05\x01\x09\x06\xa1\x01\xc0\x05\x0c\x09\x01\xa1\x01\xc0",
+			usagePage:  0x01,
+			usage:      0x06,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			info := &DeviceInfo{}
+			fillDeviceInfoUsage(info, []byte(tc.descriptor))
+
+			if info.UsagePage != tc.usagePage || info.Usage != tc.usage {
+				t.Fatalf("usage = %#x/%#x, want %#x/%#x", info.UsagePage, info.Usage, tc.usagePage, tc.usage)
+			}
+		})
+	}
+}
+
 func TestSysfsMissingDevicePreservesPath(t *testing.T) {
 	info, err := readLinuxDeviceInfo("/dev/hidraw9", t.TempDir())
 	if !errors.Is(err, os.ErrNotExist) {

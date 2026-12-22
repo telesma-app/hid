@@ -126,17 +126,30 @@ func parseLinuxID(value string) Descriptor[uint16] {
 	return Descriptor[uint16]{Value: new(uint16(n))}
 }
 
+// Usage 0 is valid on vendor pages, so stop at the first Collection rather
+// than look for a non-zero value.
 func fillDeviceInfoUsage(info *DeviceInfo, rawDescriptor []byte) {
+	var (
+		usagePage, usage uint16
+		usageSeen        bool
+	)
+
+scan:
 	for _, item := range reportparser.ParseReport(rawDescriptor) {
 		switch e := item.(type) {
 		case reportparser.UsagePage:
-			if info.UsagePage == 0 {
-				info.UsagePage = e.Value()
-			}
+			usagePage = e.Value()
 		case reportparser.Usage:
-			if info.Usage == 0 {
-				info.Usage = e.Value()
+			if !usageSeen {
+				usage, usageSeen = e.Value(), true
 			}
+		case reportparser.Collection:
+			break scan
+		case reportparser.Input, reportparser.Output, reportparser.Feature:
+			// Local items do not outlive a main item.
+			usage, usageSeen = 0, false
 		}
 	}
+
+	info.UsagePage, info.Usage = usagePage, usage
 }
