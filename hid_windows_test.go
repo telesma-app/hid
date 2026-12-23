@@ -366,6 +366,7 @@ func TestCloseWaitsForPendingIO(t *testing.T) {
 		t.Run(op, func(t *testing.T) {
 			originalRead, originalWrite := windowsReadFile, windowsWriteFile
 			originalCancel, originalResult, originalClose := windowsCancelIoEx, windowsGetOverlappedResult, windowsCloseHandle
+
 			t.Cleanup(func() {
 				windowsReadFile, windowsWriteFile = originalRead, originalWrite
 				windowsCancelIoEx, windowsGetOverlappedResult, windowsCloseHandle = originalCancel, originalResult, originalClose
@@ -375,8 +376,11 @@ func TestCloseWaitsForPendingIO(t *testing.T) {
 			cancelled := make(chan struct{}, 1)
 			drained := make(chan struct{})
 			closed := make(chan struct{}, 1)
+
 			var finish sync.Once
+
 			t.Cleanup(func() { finish.Do(func() { close(drained) }) })
+
 			begin := func(_ windows.Handle, _ []byte, _ *uint32, ov *windows.Overlapped) error {
 				started <- ov
 				return windows.ERROR_IO_PENDING
@@ -394,42 +398,54 @@ func TestCloseWaitsForPendingIO(t *testing.T) {
 				if ov != nil {
 					return errors.New("expected Close to cancel all operations")
 				}
+
 				cancelled <- struct{}{}
+
 				return nil
 			}
 
 			device := &Device{hFile: 1, inputReportByteLength: 8, outputReportByteLength: 8, readTimeout: windows.INFINITE}
+
 			run := device.Read
 			if op == "write" {
 				run = device.Write
 			}
+
 			ioDone := make(chan error, 1)
+
 			go func() {
 				_, err := run(t.Context(), []byte{0, 1})
 				ioDone <- err
 			}()
+
 			var ov *windows.Overlapped
 			select {
 			case ov = <-started:
 			case <-time.After(time.Second):
 				t.Fatal("I/O was not submitted")
 			}
+
 			closeDone := make(chan error, 1)
 			go func() { closeDone <- device.Close() }()
+
 			select {
 			case <-cancelled:
 			case <-time.After(time.Second):
 				t.Fatal("Close did not request cancellation")
 			}
+
 			if err := windows.SetEvent(ov.HEvent); err != nil {
 				t.Fatal(err)
 			}
+
 			select {
 			case <-closed:
 				t.Error("Close released the handle before I/O completed")
 			case <-time.After(20 * time.Millisecond):
 			}
+
 			finish.Do(func() { close(drained) })
+
 			select {
 			case err := <-ioDone:
 				if !errors.Is(err, windows.ERROR_OPERATION_ABORTED) {
@@ -438,6 +454,7 @@ func TestCloseWaitsForPendingIO(t *testing.T) {
 			case <-time.After(time.Second):
 				t.Fatal("cancelled I/O did not finish")
 			}
+
 			select {
 			case err := <-closeDone:
 				if err != nil {
@@ -446,6 +463,7 @@ func TestCloseWaitsForPendingIO(t *testing.T) {
 			case <-time.After(time.Second):
 				t.Fatal("Close did not return after I/O finished")
 			}
+
 			if _, err := run(t.Context(), []byte{0, 1}); !errors.Is(err, windows.ERROR_OPERATION_ABORTED) {
 				t.Errorf("I/O after Close returned %v, want ERROR_OPERATION_ABORTED", err)
 			}

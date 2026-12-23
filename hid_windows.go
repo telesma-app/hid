@@ -564,6 +564,7 @@ func (d *Device) Read(ctx context.Context, p []byte) (n int, err error) {
 
 		return 0, err
 	}
+
 	if d.isClosed() {
 		d.readMu.Unlock()
 		return 0, windows.ERROR_OPERATION_ABORTED
@@ -607,14 +608,17 @@ func (d *Device) isClosed() bool {
 	d.ioMu.Lock()
 	closed := d.closed
 	d.ioMu.Unlock()
+
 	return closed
 }
 
 func (d *Device) cancelOverlapped(overlapped *windows.Overlapped) {
 	d.handleMu.RLock()
+
 	if !d.handleClosed {
 		_ = windowsCancelIoEx(d.hFile, overlapped)
 	}
+
 	d.handleMu.RUnlock()
 }
 
@@ -622,25 +626,32 @@ func (d *Device) read(ctx context.Context, overlapped *windows.Overlapped) ioRes
 	buf := make([]byte, d.inputReportByteLength)
 
 	var done uint32
+
 	d.ioMu.Lock()
 	if d.closed {
 		d.ioMu.Unlock()
 		return ioResult{err: windows.ERROR_OPERATION_ABORTED}
 	}
+
 	if err := ctx.Err(); err != nil {
 		d.ioMu.Unlock()
 		return ioResult{err: err}
 	}
+
 	defer runtime.KeepAlive(buf)
+
 	err := windowsReadFile(d.hFile, buf, &done, overlapped)
 	d.ioMu.Unlock()
+
 	if err != nil {
 		if !errors.Is(err, windows.ERROR_IO_PENDING) {
 			return ioResult{err: err}
 		}
+
 		if ctx.Err() != nil {
 			_ = windowsCancelIoEx(d.hFile, overlapped)
 			_ = windowsGetOverlappedResult(d.hFile, overlapped, &done, true)
+
 			return ioResult{err: ctx.Err()}
 		}
 	}
@@ -649,6 +660,7 @@ func (d *Device) read(ctx context.Context, overlapped *windows.Overlapped) ioRes
 	if err != nil {
 		_ = windowsCancelIoEx(d.hFile, overlapped)
 		_ = windowsGetOverlappedResult(d.hFile, overlapped, &done, true)
+
 		return ioResult{err: err}
 	}
 
@@ -693,6 +705,7 @@ func (d *Device) Write(ctx context.Context, p []byte) (n int, err error) {
 
 		return 0, err
 	}
+
 	if d.isClosed() {
 		d.writeMu.Unlock()
 		return 0, windows.ERROR_OPERATION_ABORTED
@@ -733,22 +746,28 @@ func (d *Device) Write(ctx context.Context, p []byte) (n int, err error) {
 
 func (d *Device) write(ctx context.Context, buf []byte, overlapped *windows.Overlapped) ioResult {
 	var done uint32
+
 	d.ioMu.Lock()
 	if d.closed {
 		d.ioMu.Unlock()
 		return ioResult{err: windows.ERROR_OPERATION_ABORTED}
 	}
+
 	if err := ctx.Err(); err != nil {
 		d.ioMu.Unlock()
 		return ioResult{err: err}
 	}
+
 	defer runtime.KeepAlive(buf)
+
 	err := windowsWriteFile(d.hFile, buf, &done, overlapped)
 	d.ioMu.Unlock()
+
 	if err != nil {
 		if !errors.Is(err, windows.ERROR_IO_PENDING) {
 			return ioResult{err: err}
 		}
+
 		if ctx.Err() != nil {
 			_ = windowsCancelIoEx(d.hFile, overlapped)
 		}
@@ -817,6 +836,7 @@ func (d *Device) Close() error {
 	d.closeOnce.Do(func() {
 		// Stop submission before requesting cancellation for pending I/O.
 		d.ioMu.Lock()
+
 		d.closed = true
 		if err := windowsCancelIoEx(d.hFile, nil); err != nil && !errors.Is(err, windows.ERROR_NOT_FOUND) {
 			d.closeErr = err
@@ -825,12 +845,15 @@ func (d *Device) Close() error {
 		// CancelIoEx returns before the I/O it cancels is complete.
 		d.readMu.Lock()
 		defer d.readMu.Unlock()
+
 		d.writeMu.Lock()
 		defer d.writeMu.Unlock()
+
 		d.handleMu.Lock()
 		d.handleClosed = true
 		err := windowsCloseHandle(d.hFile)
 		d.handleMu.Unlock()
+
 		if err != nil && d.closeErr == nil {
 			d.closeErr = err
 		}
