@@ -14,6 +14,10 @@ type Device struct {
 	readTimeout             uint32
 	readMu                  sync.Mutex
 	writeMu                 sync.Mutex
+	ioMu                    sync.Mutex // serializes request submission with Close
+	closed                  bool
+	handleMu                sync.RWMutex // serializes context cancellation with handle closure
+	handleClosed            bool
 	closeOnce               sync.Once
 	closeErr                error
 }

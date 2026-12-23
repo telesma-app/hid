@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"runtime"
 	"time"
 	"unsafe"
 
@@ -37,6 +38,7 @@ var (
 	windowsReadFile            = windows.ReadFile
 	windowsWriteFile           = windows.WriteFile
 	windowsCancelIoEx          = windows.CancelIoEx
+	windowsCloseHandle         = windows.Close
 	windowsGetOverlappedResult = windows.GetOverlappedResult
 	windowsGetAttributes       = getAttributes
 	windowsGetString           = getHIDString
@@ -562,6 +564,10 @@ func (d *Device) Read(ctx context.Context, p []byte) (n int, err error) {
 
 		return 0, err
 	}
+	if d.isClosed() {
+		d.readMu.Unlock()
+		return 0, windows.ERROR_OPERATION_ABORTED
+	}
 
 	hEvent, err := windows.CreateEvent(nil, 0, 0, nil)
 	if err != nil {
@@ -579,12 +585,12 @@ func (d *Device) Read(ctx context.Context, p []byte) (n int, err error) {
 		defer d.readMu.Unlock()
 		defer func() { _ = windows.Close(hEvent) }()
 
-		result <- d.read(overlapped)
+		result <- d.read(ctx, overlapped)
 	}()
 
 	select {
 	case <-ctx.Done():
-		_ = windowsCancelIoEx(d.hFile, overlapped)
+		d.cancelOverlapped(overlapped)
 
 		return 0, ctx.Err()
 
@@ -597,18 +603,52 @@ func (d *Device) Read(ctx context.Context, p []byte) (n int, err error) {
 	}
 }
 
-func (d *Device) read(overlapped *windows.Overlapped) ioResult {
+func (d *Device) isClosed() bool {
+	d.ioMu.Lock()
+	closed := d.closed
+	d.ioMu.Unlock()
+	return closed
+}
+
+func (d *Device) cancelOverlapped(overlapped *windows.Overlapped) {
+	d.handleMu.RLock()
+	if !d.handleClosed {
+		_ = windowsCancelIoEx(d.hFile, overlapped)
+	}
+	d.handleMu.RUnlock()
+}
+
+func (d *Device) read(ctx context.Context, overlapped *windows.Overlapped) ioResult {
 	buf := make([]byte, d.inputReportByteLength)
 
 	var done uint32
-	if err := windowsReadFile(d.hFile, buf, &done, overlapped); err != nil {
+	d.ioMu.Lock()
+	if d.closed {
+		d.ioMu.Unlock()
+		return ioResult{err: windows.ERROR_OPERATION_ABORTED}
+	}
+	if err := ctx.Err(); err != nil {
+		d.ioMu.Unlock()
+		return ioResult{err: err}
+	}
+	defer runtime.KeepAlive(buf)
+	err := windowsReadFile(d.hFile, buf, &done, overlapped)
+	d.ioMu.Unlock()
+	if err != nil {
 		if !errors.Is(err, windows.ERROR_IO_PENDING) {
 			return ioResult{err: err}
+		}
+		if ctx.Err() != nil {
+			_ = windowsCancelIoEx(d.hFile, overlapped)
+			_ = windowsGetOverlappedResult(d.hFile, overlapped, &done, true)
+			return ioResult{err: ctx.Err()}
 		}
 	}
 
 	event, err := windows.WaitForSingleObject(overlapped.HEvent, d.readTimeout)
 	if err != nil {
+		_ = windowsCancelIoEx(d.hFile, overlapped)
+		_ = windowsGetOverlappedResult(d.hFile, overlapped, &done, true)
 		return ioResult{err: err}
 	}
 
@@ -653,6 +693,10 @@ func (d *Device) Write(ctx context.Context, p []byte) (n int, err error) {
 
 		return 0, err
 	}
+	if d.isClosed() {
+		d.writeMu.Unlock()
+		return 0, windows.ERROR_OPERATION_ABORTED
+	}
 
 	hEvent, err := windows.CreateEvent(nil, 0, 0, nil)
 	if err != nil {
@@ -668,12 +712,12 @@ func (d *Device) Write(ctx context.Context, p []byte) (n int, err error) {
 		defer d.writeMu.Unlock()
 		defer func() { _ = windows.Close(hEvent) }()
 
-		result <- d.write(buf, overlapped)
+		result <- d.write(ctx, buf, overlapped)
 	}()
 
 	select {
 	case <-ctx.Done():
-		_ = windowsCancelIoEx(d.hFile, overlapped)
+		d.cancelOverlapped(overlapped)
 
 		return 0, ctx.Err()
 
@@ -687,11 +731,26 @@ func (d *Device) Write(ctx context.Context, p []byte) (n int, err error) {
 	}
 }
 
-func (d *Device) write(buf []byte, overlapped *windows.Overlapped) ioResult {
+func (d *Device) write(ctx context.Context, buf []byte, overlapped *windows.Overlapped) ioResult {
 	var done uint32
-	if err := windowsWriteFile(d.hFile, buf, &done, overlapped); err != nil {
+	d.ioMu.Lock()
+	if d.closed {
+		d.ioMu.Unlock()
+		return ioResult{err: windows.ERROR_OPERATION_ABORTED}
+	}
+	if err := ctx.Err(); err != nil {
+		d.ioMu.Unlock()
+		return ioResult{err: err}
+	}
+	defer runtime.KeepAlive(buf)
+	err := windowsWriteFile(d.hFile, buf, &done, overlapped)
+	d.ioMu.Unlock()
+	if err != nil {
 		if !errors.Is(err, windows.ERROR_IO_PENDING) {
 			return ioResult{err: err}
+		}
+		if ctx.Err() != nil {
+			_ = windowsCancelIoEx(d.hFile, overlapped)
 		}
 	}
 
@@ -756,11 +815,23 @@ func (d *Device) GetFeatureReport(report []byte) (int, error) {
 
 func (d *Device) Close() error {
 	d.closeOnce.Do(func() {
+		// Stop submission before requesting cancellation for pending I/O.
+		d.ioMu.Lock()
+		d.closed = true
 		if err := windowsCancelIoEx(d.hFile, nil); err != nil && !errors.Is(err, windows.ERROR_NOT_FOUND) {
 			d.closeErr = err
 		}
-
-		if err := windows.Close(d.hFile); err != nil && d.closeErr == nil {
+		d.ioMu.Unlock()
+		// CancelIoEx returns before the I/O it cancels is complete.
+		d.readMu.Lock()
+		defer d.readMu.Unlock()
+		d.writeMu.Lock()
+		defer d.writeMu.Unlock()
+		d.handleMu.Lock()
+		d.handleClosed = true
+		err := windowsCloseHandle(d.hFile)
+		d.handleMu.Unlock()
+		if err != nil && d.closeErr == nil {
 			d.closeErr = err
 		}
 	})
