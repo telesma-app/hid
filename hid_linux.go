@@ -46,7 +46,7 @@ func Enumerate(options ...EnumerateOption) iter.Seq2[*DeviceInfo, error] {
 		for _, name := range names {
 			info, err := getLinuxDeviceInfo(name)
 			if !opts.match(info) {
-				if err != nil && !yield(nil, err) {
+				if err != nil && !opts.excludes(info) && !yield(nil, err) {
 					return
 				}
 

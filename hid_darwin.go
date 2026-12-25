@@ -699,7 +699,7 @@ func getDeviceInfo(device ioHIDDeviceRef) (*DeviceInfo, error) {
 		return nil, err
 	}
 
-	return &DeviceInfo{
+	info := &DeviceInfo{
 		Path:       strconv.FormatUint(entryID, 16),
 		VendorID:   numberDescriptor(device, "VendorID"),
 		ProductID:  numberDescriptor(device, "ProductID"),
@@ -710,7 +710,38 @@ func getDeviceInfo(device ioHIDDeviceRef) (*DeviceInfo, error) {
 		UsagePage:  uint16(intProperty(device, "PrimaryUsagePage")),
 		Usage:      uint16(intProperty(device, "PrimaryUsage")),
 		InstanceID: strconv.FormatUint(entryID, 16),
-	}, nil
+
+		InterfaceNbr: -1,
+	}
+
+	if transport := stringDescriptor(device, "Transport"); transport.Value != nil && *transport.Value == "USB" {
+		if location, ok := optionalIntProperty(device, "LocationID"); ok {
+			info.USBLocation = Descriptor[string]{Value: new(fmt.Sprintf("0x%08x", uint32(location)))}
+		}
+
+		if number, ok := optionalIntProperty(device, "bInterfaceNumber"); ok {
+			info.InterfaceNbr = int(number)
+		}
+	}
+
+	return info, nil
+}
+
+func optionalIntProperty(device ioHIDDeviceRef, key string) (int32, bool) {
+	cfKey := cfString(key)
+	defer cfRelease(cfTypeRef(cfKey))
+
+	value := ioHIDDeviceGetProperty(device, cfKey)
+	if value == 0 || cfGetTypeID(value) != cfNumberGetTypeID() {
+		return 0, false
+	}
+
+	var n int32
+	if !cfNumberGetValue(value, kCFNumberSInt32Type, uintptr(unsafe.Pointer(&n))) {
+		return 0, false
+	}
+
+	return n, true
 }
 
 func registryEntryID(device ioHIDDeviceRef) (uint64, error) {

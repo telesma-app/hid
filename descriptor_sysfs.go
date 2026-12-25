@@ -12,7 +12,7 @@ import (
 )
 
 func readLinuxDeviceInfo(path, sysfsDevicePath string) (*DeviceInfo, error) {
-	info := &DeviceInfo{Path: path}
+	info := &DeviceInfo{Path: path, InterfaceNbr: -1}
 
 	uevent, err := os.ReadFile(filepath.Join(sysfsDevicePath, "uevent"))
 
@@ -28,15 +28,18 @@ func readLinuxDeviceInfo(path, sysfsDevicePath string) (*DeviceInfo, error) {
 	}
 
 	if usb {
-		usbPath, err := linuxUSBDevicePath(sysfsDevicePath)
+		interfacePath, usbPath, err := linuxUSBDevicePath(sysfsDevicePath)
 		if err != nil {
 			info.MfrStr = Descriptor[string]{Err: err}
 			info.ProductStr = Descriptor[string]{Err: err}
 			info.SerialNbr = Descriptor[string]{Err: err}
+			info.USBLocation = Descriptor[string]{Err: err}
 		} else if usbPath != "" {
 			info.MfrStr = readLinuxString(usbPath, "manufacturer")
 			info.ProductStr = readLinuxString(usbPath, "product")
 			info.SerialNbr = readLinuxString(usbPath, "serial")
+			info.USBLocation = Descriptor[string]{Value: new(usbPath)}
+			info.InterfaceNbr = readLinuxInterfaceNumber(interfacePath)
 		}
 	}
 
@@ -50,26 +53,42 @@ func readLinuxDeviceInfo(path, sysfsDevicePath string) (*DeviceInfo, error) {
 	return info, nil
 }
 
-func linuxUSBDevicePath(hidPath string) (string, error) {
+// Both paths are empty when the parent is not a USB device.
+func linuxUSBDevicePath(hidPath string) (interfacePath, devicePath string, err error) {
 	path, err := filepath.EvalSymlinks(hidPath)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	// The USB device is two parents above HID; do not walk into a parent hub.
-	path = filepath.Dir(filepath.Dir(path))
+	interfacePath = filepath.Dir(path)
+	devicePath = filepath.Dir(interfacePath)
 
-	uevent, err := os.ReadFile(filepath.Join(path, "uevent"))
+	uevent, err := os.ReadFile(filepath.Join(devicePath, "uevent"))
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 
 	for _, line := range strings.Split(string(uevent), "\n") {
 		if line == "DEVTYPE=usb_device" {
-			return path, nil
+			return interfacePath, devicePath, nil
 		}
 	}
 
-	return "", nil
+	return "", "", nil
+}
+
+func readLinuxInterfaceNumber(interfacePath string) int {
+	data, err := os.ReadFile(filepath.Join(interfacePath, "bInterfaceNumber"))
+	if err != nil {
+		return -1
+	}
+
+	n, err := strconv.ParseUint(strings.TrimSpace(string(data)), 16, 8)
+	if err != nil {
+		return -1
+	}
+
+	return int(n)
 }
 
 func readLinuxString(path, name string) Descriptor[string] {

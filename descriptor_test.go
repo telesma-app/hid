@@ -34,3 +34,28 @@ func TestDescriptorFiltersRequireReadValue(t *testing.T) {
 		t.Fatal("optional descriptor failure hid a FIDO device")
 	}
 }
+
+func TestExcludesNeedsReadValue(t *testing.T) {
+	opts := newEnumerateOptions([]EnumerateOption{WithVendorID(0x37d7), WithUSBLocation("1-4")})
+
+	for _, tc := range []struct {
+		name string
+		info DeviceInfo
+		want bool
+	}{
+		{"other vendor", DeviceInfo{VendorID: Descriptor[uint16]{Value: new(uint16(0x1050))}}, true},
+		{"other port", DeviceInfo{USBLocation: Descriptor[string]{Value: new("1-5")}}, true},
+		{"unread vendor", DeviceInfo{VendorID: Descriptor[uint16]{Err: errors.New("unavailable")}}, false},
+		{"unknown vendor", DeviceInfo{}, false},
+		{"same vendor", DeviceInfo{VendorID: Descriptor[uint16]{Value: new(uint16(0x37d7))}}, false},
+	} {
+		if got := opts.excludes(&tc.info); got != tc.want {
+			t.Errorf("%s: excludes = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	opts = newEnumerateOptions([]EnumerateOption{WithUsagePage(0xf1d0)})
+	if opts.excludes(&DeviceInfo{UsagePage: 1}) {
+		t.Error("usage page excluded a device")
+	}
+}

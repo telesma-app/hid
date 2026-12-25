@@ -77,6 +77,17 @@ Descriptor failures do not hide a device from enumeration or events; filters
 match only successfully read values. Enumeration can return both a device and
 an error for incomplete discovery metadata; callers can still use the returned
 fields. The same error is retained as `MetadataErr` in watcher snapshots and events.
+An error without a device belongs to a device that could not be compared with
+the filters; a device that a successfully read descriptor rules out is skipped
+silently.
+
+`USBLocation` names the USB port of the physical device behind an interface.
+It is the same for all interfaces of a composite device, and for whatever is
+attached to that port later, so it can pair interfaces and follow a device
+that re-enumerates with other IDs, such as a firmware loader. The value is
+opaque and platform-specific; filter on it with `WithUSBLocation`.
+`InterfaceNbr` is the USB interface number, or `-1` when it is unknown.
+`ParentDeviceID` is set on Windows only.
 
 Pass `DeviceInfo.Path` to `OpenPath` to get a device with `Read`, `Write`, `SendFeatureReport`, `GetFeatureReport`, and `Close`. Output and feature-report buffers begin with the report ID; use `0` for an unnumbered report. Higher-level framing, such as CTAPHID, is intentionally left to packages such as [`telesma-app/ctap`](https://github.com/telesma-app/ctap).
 

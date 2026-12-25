@@ -359,3 +359,24 @@ func TestSendFeatureReportRejectsUnusableReport(t *testing.T) {
 		})
 	}
 }
+
+func TestParseWindowsUSBParent(t *testing.T) {
+	for _, tc := range []struct {
+		id             string
+		usb, composite bool
+		interfaceNbr   int
+	}{
+		{`USB\VID_37D7&PID_2401&MI_02\7&1a2b3c&0&0002`, true, true, 2},
+		{`usb\vid_37d7&pid_2401&mi_0a\7&1a2b3c&0&000a`, true, true, 10},
+		{`USB\VID_0483&PID_5720\5&2c0e8c1&0&2`, true, false, 0},
+		{`USB\VID_37D7&PID_2401&MI_`, true, true, -1},
+		{`USB\VID_37D7&PID_2401&MI_ZZ\7`, true, true, -1},
+		{`BTHLEDEVICE\{00001812-0000-1000-8000-00805F9B34FB}_DEV_VID&02045E\8&1`, false, false, -1},
+		{``, false, false, -1},
+	} {
+		usb, composite, interfaceNbr := parseWindowsUSBParent(tc.id)
+		if usb != tc.usb || composite != tc.composite || interfaceNbr != tc.interfaceNbr {
+			t.Errorf("%q = %v, %v, %d", tc.id, usb, composite, interfaceNbr)
+		}
+	}
+}

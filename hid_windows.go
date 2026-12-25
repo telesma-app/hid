@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"strconv"
+	"strings"
 	"time"
 	"unsafe"
 
@@ -31,6 +33,7 @@ var (
 	procSetupDiGetDeviceInstanceIdW      = modSetupapi.NewProc("SetupDiGetDeviceInstanceIdW")
 	procSetupDiGetDeviceInterfaceDetailW = modSetupapi.NewProc("SetupDiGetDeviceInterfaceDetailW")
 	procSetupDiGetDevicePropertyW        = modSetupapi.NewProc("SetupDiGetDevicePropertyW")
+	procSetupDiOpenDeviceInfoW           = modSetupapi.NewProc("SetupDiOpenDeviceInfoW")
 )
 
 var (
@@ -309,6 +312,93 @@ func setupDiGetDevicePropertyW(
 	return devPropType, propertyBuffer, nil
 }
 
+// setupDiOpenDeviceInfoW adds a device to the set by its instance ID.
+func setupDiOpenDeviceInfoW(deviceInfoSet windows.Handle, instanceID string) (*_SP_DEVINFO_DATA, error) {
+	instanceIDW, err := windows.UTF16PtrFromString(instanceID)
+	if err != nil {
+		return nil, err
+	}
+
+	var deviceInfoData _SP_DEVINFO_DATA
+
+	deviceInfoData.CbSize = uint32(unsafe.Sizeof(deviceInfoData))
+
+	r1, _, err := procSetupDiOpenDeviceInfoW.Call(
+		uintptr(deviceInfoSet),
+		uintptr(unsafe.Pointer(instanceIDW)),
+		0,
+		0,
+		uintptr(unsafe.Pointer(&deviceInfoData)),
+	)
+	if r1 == 0 {
+		return nil, err
+	}
+
+	return &deviceInfoData, nil
+}
+
+// setupDiGetDeviceStringW also returns the first string of a string list.
+func setupDiGetDeviceStringW(
+	deviceInfoSet windows.Handle,
+	deviceInfoData *_SP_DEVINFO_DATA,
+	devPropKey *windows.DEVPROPKEY,
+) (string, error) {
+	propertyType, buf, err := setupDiGetDevicePropertyW(deviceInfoSet, deviceInfoData, devPropKey)
+	if err != nil {
+		return "", err
+	}
+
+	if propertyType != windows.DEVPROP_TYPE_STRING && propertyType != windows.DEVPROP_TYPE_STRING_LIST {
+		return "", errors.New("string was expected")
+	}
+
+	return windows.UTF16ToString(unsafe.Slice((*uint16)(unsafe.Pointer(&buf[0])), len(buf)/2)), nil
+}
+
+// A composite device has a node per interface (MI_nn) below the USB device.
+func parseWindowsUSBParent(id string) (usb, composite bool, interfaceNbr int) {
+	id = strings.ToUpper(id)
+	if !strings.HasPrefix(id, `USB\`) {
+		return false, false, -1
+	}
+
+	_, rest, found := strings.Cut(id, "&MI_")
+	if !found {
+		return true, false, 0
+	}
+
+	if len(rest) < 2 {
+		return true, true, -1
+	}
+
+	n, err := strconv.ParseUint(rest[:2], 16, 8)
+	if err != nil {
+		return true, true, -1
+	}
+
+	return true, true, int(n)
+}
+
+func windowsUSBLocation(deviceInfoSet windows.Handle, usbID string, composite bool) Descriptor[string] {
+	usbDevice, err := setupDiOpenDeviceInfoW(deviceInfoSet, usbID)
+	if err == nil && composite {
+		if usbID, err = setupDiGetDeviceStringW(deviceInfoSet, usbDevice, &devpkeyDeviceParent); err == nil {
+			usbDevice, err = setupDiOpenDeviceInfoW(deviceInfoSet, usbID)
+		}
+	}
+
+	var location string
+	if err == nil {
+		location, err = setupDiGetDeviceStringW(deviceInfoSet, usbDevice, &devpkeyDeviceLocationPaths)
+	}
+
+	if err != nil {
+		return Descriptor[string]{Err: fmt.Errorf("USB location: %w", err)}
+	}
+
+	return Descriptor[string]{Value: &location}
+}
+
 func getDeviceInfo(devPath string) (*DeviceInfo, error) {
 	deviceInfo := &DeviceInfo{Path: devPath}
 	devicePathPtr := windows.StringToUTF16Ptr(devPath)
@@ -394,6 +484,15 @@ var (
 		}),
 		PID: 8,
 	}
+	devpkeyDeviceLocationPaths = windows.DEVPROPKEY{
+		FmtID: windows.DEVPROPGUID(windows.GUID{
+			Data1: 0xa45c254e,
+			Data2: 0xdf1c,
+			Data3: 0x4efd,
+			Data4: [8]byte{0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0},
+		}),
+		PID: 37,
+	}
 )
 
 func Enumerate(options ...EnumerateOption) iter.Seq2[*DeviceInfo, error] {
@@ -463,24 +562,27 @@ func Enumerate(options ...EnumerateOption) iter.Seq2[*DeviceInfo, error] {
 			devicePath := windows.UTF16PtrToString(&deviceInterfaceDetailData.DevicePath[0])
 			deviceInfo, err := getDeviceInfo(devicePath)
 			metadataErr = errors.Join(metadataErr, err)
-			deviceInfo.InterfaceNbr = int(interfaceMemberIndex)
+			deviceInfo.InterfaceNbr = -1
 
 			instanceID, err := setupDiGetDeviceInstanceIdW(deviceInfoSet, deviceInfoData)
 			metadataErr = errors.Join(metadataErr, err)
 			deviceInfo.InstanceID = instanceID
 
-			propertyType, parentBuf, err := setupDiGetDevicePropertyW(deviceInfoSet, deviceInfoData, &devpkeyDeviceParent)
+			parentID, err := setupDiGetDeviceStringW(deviceInfoSet, deviceInfoData, &devpkeyDeviceParent)
 			if err != nil {
-				metadataErr = errors.Join(metadataErr, err)
-			} else if propertyType != windows.DEVPROP_TYPE_STRING {
-				metadataErr = errors.Join(metadataErr, errors.New("parent device: string was expected"))
+				metadataErr = errors.Join(metadataErr, fmt.Errorf("parent device: %w", err))
 			} else {
-				u16ParentBuf := unsafe.Slice((*uint16)(unsafe.Pointer(&parentBuf[0])), len(parentBuf)/2)
-				deviceInfo.ParentDeviceID = windows.UTF16ToString(u16ParentBuf)
+				deviceInfo.ParentDeviceID = parentID
+
+				usb, composite, interfaceNbr := parseWindowsUSBParent(parentID)
+				if usb {
+					deviceInfo.InterfaceNbr = interfaceNbr
+					deviceInfo.USBLocation = windowsUSBLocation(deviceInfoSet, parentID, composite)
+				}
 			}
 
 			if !opts.match(deviceInfo) {
-				if metadataErr != nil && !yield(nil, metadataErr) {
+				if metadataErr != nil && !opts.excludes(deviceInfo) && !yield(nil, metadataErr) {
 					return
 				}
 

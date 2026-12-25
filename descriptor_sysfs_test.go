@@ -18,11 +18,12 @@ func sysfsFixture(t *testing.T, bus string) (usbPath, hidPath string) {
 	}
 
 	for path, data := range map[string]string{
-		filepath.Join(usbPath, "uevent"):            "DEVTYPE=usb_device\n",
-		filepath.Join(usbPath, "product"):           "Actual USB product\n",
-		filepath.Join(usbPath, "manufacturer"):      "Manufacturer\n",
-		filepath.Join(hidPath, "uevent"):            "HID_ID=" + bus + ":00001050:00000407\nHID_NAME=Synthetic HID name\nHID_UNIQ=not-a-serial\n",
-		filepath.Join(hidPath, "report_descriptor"): "\x06\xd0\xf1\x09\x01",
+		filepath.Join(usbPath, "uevent"):                        "DEVTYPE=usb_device\n",
+		filepath.Join(usbPath, "product"):                       "Actual USB product\n",
+		filepath.Join(usbPath, "manufacturer"):                  "Manufacturer\n",
+		filepath.Join(usbPath, "interface", "bInterfaceNumber"): "0a\n",
+		filepath.Join(hidPath, "uevent"):                        "HID_ID=" + bus + ":00001050:00000407\nHID_NAME=Synthetic HID name\nHID_UNIQ=not-a-serial\n",
+		filepath.Join(hidPath, "report_descriptor"):             "\x06\xd0\xf1\x09\x01",
 	} {
 		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
 			t.Fatal(err)
@@ -179,5 +180,39 @@ func TestSysfsMissingDevicePreservesPath(t *testing.T) {
 	if !errors.Is(info.VendorID.Err, os.ErrNotExist) || !errors.Is(info.ProductID.Err, os.ErrNotExist) ||
 		!errors.Is(info.HIDName.Err, os.ErrNotExist) || !errors.Is(info.HIDUnique.Err, os.ErrNotExist) {
 		t.Fatalf("missing device lost descriptor errors: %#v", info)
+	}
+}
+
+func TestSysfsUSBLocationAndInterface(t *testing.T) {
+	usbPath, hidPath := sysfsFixture(t, "0003")
+
+	want, err := filepath.EvalSymlinks(usbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	info, err := readLinuxDeviceInfo("/dev/hidraw-test", hidPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if info.USBLocation.Value == nil || *info.USBLocation.Value != want || info.InterfaceNbr != 10 {
+		t.Fatalf("location = %#v, interface = %d", info.USBLocation, info.InterfaceNbr)
+	}
+
+	if err := os.Remove(filepath.Join(usbPath, "interface", "bInterfaceNumber")); err != nil {
+		t.Fatal(err)
+	}
+
+	info, err = readLinuxDeviceInfo("/dev/hidraw-test", hidPath)
+	if err != nil || info.InterfaceNbr != -1 {
+		t.Fatalf("interface = %d, error = %v", info.InterfaceNbr, err)
+	}
+
+	_, hidPath = sysfsFixture(t, "0005")
+
+	info, err = readLinuxDeviceInfo("/dev/hidraw-test", hidPath)
+	if err != nil || info.USBLocation != (Descriptor[string]{}) || info.InterfaceNbr != -1 {
+		t.Fatalf("Bluetooth location = %#v, interface = %d, error = %v", info.USBLocation, info.InterfaceNbr, err)
 	}
 }

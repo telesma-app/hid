@@ -19,9 +19,10 @@ type DeviceInfo struct {
 	ProductStr     Descriptor[string]
 	UsagePage      uint16 // Usage Page for Device/Interface
 	Usage          uint16 // Usage for Device/Interface
-	InterfaceNbr   int    // USB Interface Number
+	InterfaceNbr   int    // USB Interface Number, -1 if unknown
 	InstanceID     string
-	ParentDeviceID string
+	ParentDeviceID string             // Windows only
+	USBLocation    Descriptor[string] // USB port of the physical device, platform-specific
 	// HIDName and HIDUnique retain Linux HID_NAME and HID_UNIQ separately from
 	// USB descriptors. HIDUnique may be a transport address.
 	HIDName   Descriptor[string]
@@ -43,6 +44,7 @@ type enumerateOptions struct {
 	interfaceNbr   *int
 	instanceID     *string
 	parentDeviceID *string
+	usbLocation    *string
 }
 
 func WithPath(path string) EnumerateOption {
@@ -117,6 +119,12 @@ func WithParentDeviceID(parentDeviceID string) EnumerateOption {
 	}
 }
 
+func WithUSBLocation(usbLocation string) EnumerateOption {
+	return func(opts *enumerateOptions) {
+		opts.usbLocation = &usbLocation
+	}
+}
+
 func newEnumerateOptions(options []EnumerateOption) enumerateOptions {
 	var opts enumerateOptions
 	for _, option := range options {
@@ -175,5 +183,23 @@ func (opts enumerateOptions) match(info *DeviceInfo) bool {
 		return false
 	}
 
+	if opts.usbLocation != nil && (info.USBLocation.Value == nil || *info.USBLocation.Value != *opts.usbLocation) {
+		return false
+	}
+
 	return true
+}
+
+// excludes reports whether a successfully read descriptor differs from its filter.
+func (opts enumerateOptions) excludes(info *DeviceInfo) bool {
+	return differs(opts.vendorID, info.VendorID.Value) ||
+		differs(opts.productID, info.ProductID.Value) ||
+		differs(opts.serialNbr, info.SerialNbr.Value) ||
+		differs(opts.mfrStr, info.MfrStr.Value) ||
+		differs(opts.productStr, info.ProductStr.Value) ||
+		differs(opts.usbLocation, info.USBLocation.Value)
+}
+
+func differs[T comparable](want, got *T) bool {
+	return want != nil && got != nil && *want != *got
 }
