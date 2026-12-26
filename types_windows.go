@@ -14,6 +14,8 @@ type Device struct {
 	readTimeout             uint32
 	readMu                  sync.Mutex
 	writeMu                 sync.Mutex
+	mu                      sync.RWMutex // guards closed, and the handle against Close
+	closed                  bool
 	closeOnce               sync.Once
 	closeErr                error
 }

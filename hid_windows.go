@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -40,6 +42,7 @@ var (
 	windowsReadFile            = windows.ReadFile
 	windowsWriteFile           = windows.WriteFile
 	windowsCancelIoEx          = windows.CancelIoEx
+	windowsCloseHandle         = windows.Close
 	windowsGetOverlappedResult = windows.GetOverlappedResult
 	windowsGetAttributes       = getAttributes
 	windowsGetString           = getHIDString
@@ -657,71 +660,157 @@ func OpenPath(path string, opts ...Option) (*Device, error) {
 }
 
 func (d *Device) Read(ctx context.Context, p []byte) (n int, err error) {
-	d.readMu.Lock()
+	r := d.runIO(ctx, &d.readMu, d.read)
+	if r.err != nil {
+		return 0, r.err
+	}
+
+	return copy(p, r.data), nil
+}
+
+func (d *Device) Write(ctx context.Context, p []byte) (n int, err error) {
+	if len(p) > int(d.outputReportByteLength) {
+		return 0, ErrReportTooLarge
+	}
+
+	buf := make([]byte, d.outputReportByteLength)
+	copy(buf, p)
+
+	r := d.runIO(ctx, &d.writeMu, func(ctx context.Context, overlapped *windows.Overlapped) ioResult {
+		return d.write(ctx, buf, overlapped)
+	})
+	if r.err != nil {
+		return 0, r.err
+	}
+
+	// The native write is padded, so report the caller's byte count.
+	return len(p), nil
+}
+
+// runIO runs op on its own goroutine so that a cancelled ctx returns at once.
+// mu stays locked until op has finished with the handle.
+func (d *Device) runIO(
+	ctx context.Context,
+	mu *sync.Mutex,
+	op func(context.Context, *windows.Overlapped) ioResult,
+) ioResult {
+	mu.Lock()
 
 	if err := ctx.Err(); err != nil {
-		d.readMu.Unlock()
-
-		return 0, err
+		mu.Unlock()
+		return ioResult{err: err}
 	}
 
 	hEvent, err := windows.CreateEvent(nil, 0, 0, nil)
 	if err != nil {
-		d.readMu.Unlock()
-		return 0, err
+		mu.Unlock()
+		return ioResult{err: err}
 	}
 
-	overlapped := &windows.Overlapped{
-		HEvent: hEvent,
-	}
-
+	overlapped := &windows.Overlapped{HEvent: hEvent}
 	result := make(chan ioResult, 1)
 
 	go func() {
-		defer d.readMu.Unlock()
+		defer mu.Unlock()
 		defer func() { _ = windows.Close(hEvent) }()
 
-		result <- d.read(overlapped)
+		result <- op(ctx, overlapped)
 	}()
 
 	select {
 	case <-ctx.Done():
-		_ = windowsCancelIoEx(d.hFile, overlapped)
-
-		return 0, ctx.Err()
-
+		d.cancel(overlapped)
+		return ioResult{err: ctx.Err()}
 	case r := <-result:
-		if r.err != nil {
-			return 0, r.err
-		}
-
-		return copy(p, r.data), nil
+		return r
 	}
 }
 
-func (d *Device) read(overlapped *windows.Overlapped) ioResult {
-	buf := make([]byte, d.inputReportByteLength)
+// submit starts an overlapped request unless the device is closed.
+func (d *Device) submit(
+	ctx context.Context,
+	start func(windows.Handle, []byte, *uint32, *windows.Overlapped) error,
+	buf []byte,
+	overlapped *windows.Overlapped,
+) error {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
 
-	var done uint32
-	if err := windowsReadFile(d.hFile, buf, &done, overlapped); err != nil {
-		if !errors.Is(err, windows.ERROR_IO_PENDING) {
-			return ioResult{err: err}
-		}
+	if d.closed {
+		return ErrDeviceClosed
 	}
 
-	event, err := windows.WaitForSingleObject(overlapped.HEvent, d.readTimeout)
-	if err != nil {
+	var done uint32
+	if err := start(d.hFile, buf, &done, overlapped); err != nil && !errors.Is(err, windows.ERROR_IO_PENDING) {
+		return err
+	}
+
+	// A cancellation that came before the request existed found nothing to cancel.
+	if ctx.Err() != nil {
+		_ = windowsCancelIoEx(d.hFile, overlapped)
+	}
+
+	return nil
+}
+
+// await waits for a submitted request and returns the transferred byte count.
+func (d *Device) await(ctx context.Context, overlapped *windows.Overlapped) (uint32, error) {
+	var done uint32
+
+	err := windowsGetOverlappedResult(d.hFile, overlapped, &done, true)
+	if !errors.Is(err, windows.ERROR_OPERATION_ABORTED) {
+		return done, err
+	}
+
+	// Name what aborted the request.
+	d.mu.RLock()
+	closed := d.closed
+	d.mu.RUnlock()
+
+	if closed {
+		return 0, ErrDeviceClosed
+	}
+
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return 0, ctxErr
+	}
+
+	return 0, err
+}
+
+// cancel aborts one request. Close aborts the rest itself, and the handle
+// may be gone after it.
+func (d *Device) cancel(overlapped *windows.Overlapped) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+
+	if !d.closed {
+		_ = windowsCancelIoEx(d.hFile, overlapped)
+	}
+}
+
+func (d *Device) read(ctx context.Context, overlapped *windows.Overlapped) ioResult {
+	buf := make([]byte, d.inputReportByteLength)
+	defer runtime.KeepAlive(buf)
+
+	if err := d.submit(ctx, windowsReadFile, buf, overlapped); err != nil {
 		return ioResult{err: err}
 	}
 
-	if event != windows.WAIT_OBJECT_0 {
-		_ = windowsCancelIoEx(d.hFile, overlapped)
-		_ = windowsGetOverlappedResult(d.hFile, overlapped, &done, true)
-
-		return ioResult{err: fmt.Errorf("unexpected event: %d", event)}
+	event, err := windows.WaitForSingleObject(overlapped.HEvent, d.readTimeout)
+	if err == nil && event != windows.WAIT_OBJECT_0 {
+		err = fmt.Errorf("unexpected event: %d", event)
 	}
 
-	if err := windowsGetOverlappedResult(d.hFile, overlapped, &done, true); err != nil {
+	if err != nil {
+		_ = windowsCancelIoEx(d.hFile, overlapped)
+		_, _ = d.await(ctx, overlapped)
+
+		return ioResult{err: err}
+	}
+
+	done, err := d.await(ctx, overlapped)
+	if err != nil {
 		return ioResult{err: err}
 	}
 
@@ -740,64 +829,15 @@ func (d *Device) read(overlapped *windows.Overlapped) ioResult {
 	return ioResult{n: len(buf), data: buf}
 }
 
-func (d *Device) Write(ctx context.Context, p []byte) (n int, err error) {
-	if len(p) > int(d.outputReportByteLength) {
-		return 0, ErrReportTooLarge
+func (d *Device) write(ctx context.Context, buf []byte, overlapped *windows.Overlapped) ioResult {
+	defer runtime.KeepAlive(buf)
+
+	if err := d.submit(ctx, windowsWriteFile, buf, overlapped); err != nil {
+		return ioResult{err: err}
 	}
 
-	buf := make([]byte, d.outputReportByteLength)
-	copy(buf, p)
-
-	d.writeMu.Lock()
-
-	if err := ctx.Err(); err != nil {
-		d.writeMu.Unlock()
-
-		return 0, err
-	}
-
-	hEvent, err := windows.CreateEvent(nil, 0, 0, nil)
+	done, err := d.await(ctx, overlapped)
 	if err != nil {
-		d.writeMu.Unlock()
-		return 0, err
-	}
-
-	overlapped := &windows.Overlapped{HEvent: hEvent}
-
-	result := make(chan ioResult, 1)
-
-	go func() {
-		defer d.writeMu.Unlock()
-		defer func() { _ = windows.Close(hEvent) }()
-
-		result <- d.write(buf, overlapped)
-	}()
-
-	select {
-	case <-ctx.Done():
-		_ = windowsCancelIoEx(d.hFile, overlapped)
-
-		return 0, ctx.Err()
-
-	case r := <-result:
-		if r.err != nil {
-			return 0, r.err
-		}
-
-		// The native write is padded, so report the caller's byte count.
-		return len(p), nil
-	}
-}
-
-func (d *Device) write(buf []byte, overlapped *windows.Overlapped) ioResult {
-	var done uint32
-	if err := windowsWriteFile(d.hFile, buf, &done, overlapped); err != nil {
-		if !errors.Is(err, windows.ERROR_IO_PENDING) {
-			return ioResult{err: err}
-		}
-	}
-
-	if err := windowsGetOverlappedResult(d.hFile, overlapped, &done, true); err != nil {
 		return ioResult{err: err}
 	}
 
@@ -856,14 +896,26 @@ func (d *Device) GetFeatureReport(report []byte) (int, error) {
 	return copy(report, buffer), nil
 }
 
+// Close cancels pending reads and writes and waits for them to finish.
+// Later reads and writes return ErrDeviceClosed.
 func (d *Device) Close() error {
 	d.closeOnce.Do(func() {
-		if err := windowsCancelIoEx(d.hFile, nil); err != nil && !errors.Is(err, windows.ERROR_NOT_FOUND) {
-			d.closeErr = err
-		}
+		// No request starts after this, and those in flight are cancelled.
+		d.mu.Lock()
+		d.closed = true
+		cancelErr := windowsCancelIoEx(d.hFile, nil)
+		d.mu.Unlock()
 
-		if err := windows.Close(d.hFile); err != nil && d.closeErr == nil {
-			d.closeErr = err
+		// A cancelled request uses the handle until it completes.
+		d.readMu.Lock()
+		defer d.readMu.Unlock()
+
+		d.writeMu.Lock()
+		defer d.writeMu.Unlock()
+
+		d.closeErr = windowsCloseHandle(d.hFile)
+		if cancelErr != nil && !errors.Is(cancelErr, windows.ERROR_NOT_FOUND) {
+			d.closeErr = cancelErr
 		}
 	})
 

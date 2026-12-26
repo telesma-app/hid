@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -379,4 +381,233 @@ func TestParseWindowsUSBParent(t *testing.T) {
 			t.Errorf("%q = %v, %v, %d", tc.id, usb, composite, interfaceNbr)
 		}
 	}
+}
+
+func TestCloseWaitsForPendingIO(t *testing.T) {
+	for _, op := range []string{"read", "write"} {
+		t.Run(op, func(t *testing.T) {
+			originalRead, originalWrite := windowsReadFile, windowsWriteFile
+			originalCancel, originalResult, originalClose := windowsCancelIoEx, windowsGetOverlappedResult, windowsCloseHandle
+
+			t.Cleanup(func() {
+				windowsReadFile, windowsWriteFile = originalRead, originalWrite
+				windowsCancelIoEx, windowsGetOverlappedResult, windowsCloseHandle = originalCancel, originalResult, originalClose
+			})
+
+			started := make(chan *windows.Overlapped, 1)
+			cancelled := make(chan struct{}, 1)
+			drained := make(chan struct{})
+			closed := make(chan struct{}, 1)
+
+			var finish sync.Once
+
+			t.Cleanup(func() { finish.Do(func() { close(drained) }) })
+
+			begin := func(_ windows.Handle, _ []byte, _ *uint32, ov *windows.Overlapped) error {
+				started <- ov
+				return windows.ERROR_IO_PENDING
+			}
+			windowsReadFile, windowsWriteFile = begin, begin
+			windowsGetOverlappedResult = func(windows.Handle, *windows.Overlapped, *uint32, bool) error {
+				<-drained
+				return windows.ERROR_OPERATION_ABORTED
+			}
+			windowsCloseHandle = func(windows.Handle) error {
+				closed <- struct{}{}
+				return nil
+			}
+			windowsCancelIoEx = func(_ windows.Handle, ov *windows.Overlapped) error {
+				if ov != nil {
+					return errors.New("expected Close to cancel all operations")
+				}
+
+				cancelled <- struct{}{}
+
+				return nil
+			}
+
+			device := &Device{hFile: 1, inputReportByteLength: 8, outputReportByteLength: 8, readTimeout: windows.INFINITE}
+
+			run := device.Read
+			if op == "write" {
+				run = device.Write
+			}
+
+			ioDone := make(chan error, 1)
+
+			go func() {
+				_, err := run(t.Context(), []byte{0, 1})
+				ioDone <- err
+			}()
+
+			var ov *windows.Overlapped
+			select {
+			case ov = <-started:
+			case <-time.After(time.Second):
+				t.Fatal("I/O was not submitted")
+			}
+
+			closeDone := make(chan error, 1)
+			go func() { closeDone <- device.Close() }()
+
+			select {
+			case <-cancelled:
+			case <-time.After(time.Second):
+				t.Fatal("Close did not request cancellation")
+			}
+
+			if err := windows.SetEvent(ov.HEvent); err != nil {
+				t.Fatal(err)
+			}
+
+			select {
+			case <-closed:
+				t.Error("Close released the handle before I/O completed")
+			case <-time.After(20 * time.Millisecond):
+			}
+
+			finish.Do(func() { close(drained) })
+
+			select {
+			case err := <-ioDone:
+				if !errors.Is(err, ErrDeviceClosed) {
+					t.Errorf("pending I/O returned %v, want ErrDeviceClosed", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("cancelled I/O did not finish")
+			}
+
+			select {
+			case err := <-closeDone:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("Close did not return after I/O finished")
+			}
+
+			if _, err := run(t.Context(), []byte{0, 1}); !errors.Is(err, ErrDeviceClosed) {
+				t.Errorf("I/O after Close returned %v, want ErrDeviceClosed", err)
+			}
+		})
+	}
+}
+
+func TestCancelDuringSubmissionReturnsContextError(t *testing.T) {
+	for _, op := range []string{"read", "write"} {
+		t.Run(op, func(t *testing.T) {
+			originalRead, originalWrite := windowsReadFile, windowsWriteFile
+			originalCancel, originalResult, originalClose := windowsCancelIoEx, windowsGetOverlappedResult, windowsCloseHandle
+
+			t.Cleanup(func() {
+				windowsReadFile, windowsWriteFile = originalRead, originalWrite
+				windowsCancelIoEx, windowsGetOverlappedResult, windowsCloseHandle = originalCancel, originalResult, originalClose
+			})
+
+			ctx, cancel := context.WithCancel(t.Context())
+
+			var pending atomic.Bool
+
+			missed := make(chan struct{}, 1)
+			aborted := make(chan struct{})
+
+			// The caller's cancellation arrives before the request exists.
+			begin := func(windows.Handle, []byte, *uint32, *windows.Overlapped) error {
+				cancel()
+				<-missed
+				pending.Store(true)
+
+				return windows.ERROR_IO_PENDING
+			}
+			windowsReadFile, windowsWriteFile = begin, begin
+			windowsCancelIoEx = func(_ windows.Handle, ov *windows.Overlapped) error {
+				if !pending.CompareAndSwap(true, false) {
+					select {
+					case missed <- struct{}{}:
+					default:
+					}
+
+					return windows.ERROR_NOT_FOUND
+				}
+
+				close(aborted)
+
+				return windows.SetEvent(ov.HEvent)
+			}
+			windowsGetOverlappedResult = func(windows.Handle, *windows.Overlapped, *uint32, bool) error {
+				<-aborted
+				return windows.ERROR_OPERATION_ABORTED
+			}
+			windowsCloseHandle = func(windows.Handle) error { return nil }
+
+			device := &Device{hFile: 1, inputReportByteLength: 8, outputReportByteLength: 8, readTimeout: windows.INFINITE}
+
+			run := device.Read
+			if op == "write" {
+				run = device.Write
+			}
+
+			if _, err := run(ctx, []byte{0, 1}); !errors.Is(err, context.Canceled) {
+				t.Fatalf("got %v, want context.Canceled", err)
+			}
+
+			select {
+			case <-aborted:
+			case <-time.After(time.Second):
+				t.Fatal("request was left pending")
+			}
+
+			// Close waits for the request to release the device.
+			if err := device.Close(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestAbortedWriteReportsContextError(t *testing.T) {
+	originalWrite, originalCancel, originalResult := windowsWriteFile, windowsCancelIoEx, windowsGetOverlappedResult
+
+	t.Cleanup(func() {
+		windowsWriteFile, windowsCancelIoEx, windowsGetOverlappedResult = originalWrite, originalCancel, originalResult
+	})
+
+	ctx, cancel := context.WithCancel(t.Context())
+
+	windowsWriteFile = func(windows.Handle, []byte, *uint32, *windows.Overlapped) error {
+		cancel()
+		return windows.ERROR_IO_PENDING
+	}
+	windowsCancelIoEx = func(windows.Handle, *windows.Overlapped) error { return nil }
+	windowsGetOverlappedResult = func(windows.Handle, *windows.Overlapped, *uint32, bool) error {
+		return windows.ERROR_OPERATION_ABORTED
+	}
+
+	device := &Device{hFile: 1, outputReportByteLength: 8}
+
+	// Write itself may report the cancellation first, so ask the request.
+	if r := device.write(ctx, make([]byte, 8), &windows.Overlapped{}); !errors.Is(r.err, context.Canceled) {
+		t.Fatalf("got %v, want context.Canceled", r.err)
+	}
+}
+
+func TestCancelAfterCloseSkipsHandle(t *testing.T) {
+	originalCancel, originalClose := windowsCancelIoEx, windowsCloseHandle
+
+	t.Cleanup(func() { windowsCancelIoEx, windowsCloseHandle = originalCancel, originalClose })
+
+	windowsCancelIoEx = func(windows.Handle, *windows.Overlapped) error { return nil }
+	windowsCloseHandle = func(windows.Handle) error { return nil }
+
+	device := &Device{hFile: 1}
+	if err := device.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	windowsCancelIoEx = func(windows.Handle, *windows.Overlapped) error {
+		t.Error("cancellation used a closed handle")
+		return nil
+	}
+
+	device.cancel(&windows.Overlapped{})
 }

@@ -236,7 +236,7 @@ func (d *Device) Read(ctx context.Context, p []byte) (int, error) {
 			default:
 			}
 
-			return 0, errors.New("device closed")
+			return 0, ErrDeviceClosed
 		}
 
 		return copy(p, report), nil
@@ -262,7 +262,7 @@ func (d *Device) Write(ctx context.Context, p []byte) (int, error) {
 	case <-ctx.Done():
 		return 0, ctx.Err()
 	case <-d.closing:
-		return 0, errors.New("device closed")
+		return 0, ErrDeviceClosed
 	case <-d.removed:
 		return 0, errDarwinDeviceRemoved
 	case d.writes <- request:
@@ -272,7 +272,7 @@ func (d *Device) Write(ctx context.Context, p []byte) (int, error) {
 	case <-ctx.Done():
 		return 0, ctx.Err()
 	case <-d.closing:
-		return 0, errors.New("device closed")
+		return 0, ErrDeviceClosed
 	case <-d.removed:
 		return 0, errDarwinDeviceRemoved
 	case err := <-request.result:
@@ -299,7 +299,7 @@ func (d *Device) runWrites() {
 		case request := <-d.writes:
 			select {
 			case <-d.closing:
-				request.result <- errors.New("device closed")
+				request.result <- ErrDeviceClosed
 				return
 			case <-d.removed:
 				request.result <- errDarwinDeviceRemoved
