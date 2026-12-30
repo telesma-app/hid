@@ -23,8 +23,6 @@ var (
 	procHidD_GetManufacturerString       = modHidsdi.NewProc("HidD_GetManufacturerString")
 	procHidD_GetProductString            = modHidsdi.NewProc("HidD_GetProductString")
 	procHidD_GetSerialNumberString       = modHidsdi.NewProc("HidD_GetSerialNumberString")
-	procHidD_GetFeature                  = modHidsdi.NewProc("HidD_GetFeature")
-	procHidD_SetFeature                  = modHidsdi.NewProc("HidD_SetFeature")
 	procHidD_GetPreparsedData            = modHidsdi.NewProc("HidD_GetPreparsedData")
 	procHidD_FreePreparsedData           = modHidsdi.NewProc("HidD_FreePreparsedData")
 	procHidP_GetCaps                     = modHidsdi.NewProc("HidP_GetCaps")
@@ -41,6 +39,7 @@ var (
 var (
 	windowsReadFile            = windows.ReadFile
 	windowsWriteFile           = windows.WriteFile
+	windowsDeviceIoControl     = windows.DeviceIoControl
 	windowsCancelIoEx          = windows.CancelIoEx
 	windowsCloseHandle         = windows.Close
 	windowsGetOverlappedResult = windows.GetOverlappedResult
@@ -860,18 +859,31 @@ func (d *Device) SendFeatureReport(report []byte) error {
 	buffer := make([]byte, d.featureReportByteLength)
 	copy(buffer, report)
 
-	r1, _, err := procHidD_SetFeature.Call(
-		uintptr(d.hFile),
-		uintptr(unsafe.Pointer(unsafe.SliceData(buffer))),
-		uintptr(len(buffer)),
-	)
-	if r1 == 0 {
-		return err
-	}
-
-	return nil
+	return d.runIO(context.Background(), &d.featureMu, func(ctx context.Context, overlapped *windows.Overlapped) ioResult {
+		return d.setFeature(ctx, buffer, overlapped)
+	}).err
 }
 
+// setFeature sends the request that HidD_SetFeature would, in a form that
+// Close can cancel and wait for.
+func (d *Device) setFeature(ctx context.Context, buf []byte, overlapped *windows.Overlapped) ioResult {
+	defer runtime.KeepAlive(buf)
+
+	if err := d.submit(ctx, ioctlSetFeature, buf, overlapped); err != nil {
+		return ioResult{err: err}
+	}
+
+	_, err := d.await(ctx, overlapped)
+
+	return ioResult{err: err}
+}
+
+func ioctlSetFeature(h windows.Handle, buf []byte, done *uint32, overlapped *windows.Overlapped) error {
+	return windowsDeviceIoControl(h, _IOCTL_HID_SET_FEATURE, unsafe.SliceData(buf), uint32(len(buf)), nil, 0, done, overlapped)
+}
+
+// GetFeatureReport returns the number of bytes the device sent, including the
+// report ID.
 func (d *Device) GetFeatureReport(report []byte) (int, error) {
 	if len(report) == 0 {
 		return 0, ErrEmptyFeatureReport
@@ -884,20 +896,50 @@ func (d *Device) GetFeatureReport(report []byte) (int, error) {
 	buffer := make([]byte, d.featureReportByteLength)
 	buffer[0] = report[0]
 
-	r1, _, err := procHidD_GetFeature.Call(
-		uintptr(d.hFile),
-		uintptr(unsafe.Pointer(unsafe.SliceData(buffer))),
-		uintptr(len(buffer)),
-	)
-	if r1 == 0 {
-		return 0, err
+	r := d.runIO(context.Background(), &d.featureMu, func(ctx context.Context, overlapped *windows.Overlapped) ioResult {
+		return d.getFeature(ctx, buffer, overlapped)
+	})
+	if r.err != nil {
+		return 0, r.err
 	}
 
-	return copy(report, buffer), nil
+	return copy(report, r.data), nil
 }
 
-// Close cancels pending reads and writes and waits for them to finish.
-// Later reads and writes return ErrDeviceClosed.
+// getFeature sends the request itself because HidD_GetFeature does not report
+// the length of the reply.
+func (d *Device) getFeature(ctx context.Context, buf []byte, overlapped *windows.Overlapped) ioResult {
+	defer runtime.KeepAlive(buf)
+
+	// The reply may start with a different ID.
+	unnumbered := buf[0] == 0
+
+	if err := d.submit(ctx, ioctlGetFeature, buf, overlapped); err != nil {
+		return ioResult{err: err}
+	}
+
+	done, err := d.await(ctx, overlapped)
+	if err != nil {
+		return ioResult{err: err}
+	}
+
+	n := int(done)
+	if unnumbered {
+		// The count leaves out the zero that stands for the missing ID.
+		n++
+	}
+
+	n = min(n, len(buf))
+
+	return ioResult{n: n, data: buf[:n]}
+}
+
+func ioctlGetFeature(h windows.Handle, buf []byte, done *uint32, overlapped *windows.Overlapped) error {
+	return windowsDeviceIoControl(h, _IOCTL_HID_GET_FEATURE, nil, 0, unsafe.SliceData(buf), uint32(len(buf)), done, overlapped)
+}
+
+// Close cancels pending reads, writes and feature report requests and waits
+// for them to finish. Later ones return ErrDeviceClosed.
 func (d *Device) Close() error {
 	d.closeOnce.Do(func() {
 		// No request starts after this, and those in flight are cancelled.
@@ -912,6 +954,9 @@ func (d *Device) Close() error {
 
 		d.writeMu.Lock()
 		defer d.writeMu.Unlock()
+
+		d.featureMu.Lock()
+		defer d.featureMu.Unlock()
 
 		d.closeErr = windowsCloseHandle(d.hFile)
 		if cancelErr != nil && !errors.Is(cancelErr, windows.ERROR_NOT_FOUND) {

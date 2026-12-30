@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -304,6 +305,99 @@ func TestGetFeatureReportRejectsUnusableBuffer(t *testing.T) {
 	}
 }
 
+func TestGetFeatureReportReturnsTransferredLength(t *testing.T) {
+	originalControl, originalResult := windowsDeviceIoControl, windowsGetOverlappedResult
+
+	t.Cleanup(func() {
+		windowsDeviceIoControl, windowsGetOverlappedResult = originalControl, originalResult
+	})
+
+	for _, tc := range []struct {
+		name   string
+		id     byte
+		native []byte // buffer contents after the request
+		done   uint32
+		size   int // caller's buffer
+		want   []byte
+	}{
+		{"short numbered", 1, []byte{1, 2, 3}, 3, 5, []byte{1, 2, 3}},
+		{"full numbered", 1, []byte{1, 2, 3, 4, 5}, 5, 5, []byte{1, 2, 3, 4, 5}},
+		{"stale ID", 1, []byte{2, 7, 8}, 3, 5, []byte{2, 7, 8}},
+		{"numbered reply with zero ID", 1, []byte{0, 7, 8}, 3, 5, []byte{0, 7, 8}},
+		{"short unnumbered", 0, []byte{0, 2, 3}, 2, 5, []byte{0, 2, 3}},
+		{"full unnumbered", 0, []byte{0, 2, 3, 4, 5}, 4, 5, []byte{0, 2, 3, 4, 5}},
+		{"count includes zero ID", 0, []byte{0, 2, 3, 4, 5}, 5, 5, []byte{0, 2, 3, 4, 5}},
+		{"small caller buffer", 1, []byte{1, 2, 3, 4, 5}, 5, 2, []byte{1, 2}},
+		{"empty reply", 1, nil, 0, 5, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			windowsDeviceIoControl = func(_ windows.Handle, code uint32, in *byte, inSize uint32, out *byte, outSize uint32, _ *uint32, ov *windows.Overlapped) error {
+				if code != _IOCTL_HID_GET_FEATURE || in != nil || inSize != 0 || outSize != 5 || *out != tc.id || ov == nil {
+					t.Errorf("unexpected request: code=%#x sizes=%d/%d id=%d", code, inSize, outSize, *out)
+				}
+
+				copy(unsafe.Slice(out, outSize), tc.native)
+
+				return windows.ERROR_IO_PENDING
+			}
+			windowsGetOverlappedResult = func(_ windows.Handle, _ *windows.Overlapped, done *uint32, _ bool) error {
+				*done = tc.done
+
+				return nil
+			}
+
+			device := &Device{hFile: 1, featureReportByteLength: 5}
+			report := bytes.Repeat([]byte{0xcc}, tc.size+1)
+			report[0] = tc.id
+
+			n, err := device.GetFeatureReport(report[:tc.size])
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if n != len(tc.want) || !bytes.Equal(report[:n], tc.want) {
+				t.Fatalf("got %d bytes in %x, want %x", n, report, tc.want)
+			}
+
+			if n > 0 && report[n] != 0xcc {
+				t.Errorf("bytes after the reply were changed: %x", report)
+			}
+		})
+	}
+}
+
+func TestGetFeatureReportFailureKeepsNativeError(t *testing.T) {
+	originalControl, originalResult := windowsDeviceIoControl, windowsGetOverlappedResult
+
+	t.Cleanup(func() {
+		windowsDeviceIoControl, windowsGetOverlappedResult = originalControl, originalResult
+	})
+
+	for _, tc := range []struct {
+		name           string
+		submit, result error
+	}{
+		{"on submission", windows.ERROR_GEN_FAILURE, nil},
+		{"on completion", windows.ERROR_IO_PENDING, windows.ERROR_GEN_FAILURE},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			windowsDeviceIoControl = func(windows.Handle, uint32, *byte, uint32, *byte, uint32, *uint32, *windows.Overlapped) error {
+				return tc.submit
+			}
+			windowsGetOverlappedResult = func(windows.Handle, *windows.Overlapped, *uint32, bool) error {
+				return tc.result
+			}
+
+			device := &Device{hFile: 1, featureReportByteLength: 5}
+
+			n, err := device.GetFeatureReport([]byte{1, 0, 0})
+			if n != 0 || !errors.Is(err, windows.ERROR_GEN_FAILURE) {
+				t.Fatalf("got %d, %v, want 0 and ERROR_GEN_FAILURE", n, err)
+			}
+		})
+	}
+}
+
 func TestWriteRejectsOversizedReport(t *testing.T) {
 	originalWrite := windowsWriteFile
 
@@ -362,6 +456,80 @@ func TestSendFeatureReportRejectsUnusableReport(t *testing.T) {
 	}
 }
 
+func TestSendFeatureReportPadsToReportLength(t *testing.T) {
+	originalControl, originalResult := windowsDeviceIoControl, windowsGetOverlappedResult
+
+	t.Cleanup(func() {
+		windowsDeviceIoControl, windowsGetOverlappedResult = originalControl, originalResult
+	})
+
+	var sent []byte
+
+	windowsDeviceIoControl = func(_ windows.Handle, code uint32, in *byte, inSize uint32, out *byte, outSize uint32, _ *uint32, ov *windows.Overlapped) error {
+		if code != _IOCTL_HID_SET_FEATURE || out != nil || outSize != 0 || ov == nil {
+			t.Errorf("unexpected request: code=%#x out=%d", code, outSize)
+		}
+
+		sent = bytes.Clone(unsafe.Slice(in, inSize))
+
+		return windows.ERROR_IO_PENDING
+	}
+	// The count of a request without an output buffer says nothing.
+	windowsGetOverlappedResult = func(_ windows.Handle, _ *windows.Overlapped, done *uint32, _ bool) error {
+		*done = 0
+
+		return nil
+	}
+
+	device := &Device{hFile: 1, featureReportByteLength: 5}
+
+	if err := device.SendFeatureReport([]byte{2, 7}); err != nil {
+		t.Fatal(err)
+	}
+
+	if want := []byte{2, 7, 0, 0, 0}; !bytes.Equal(sent, want) {
+		t.Errorf("got native buffer %x, want %x", sent, want)
+	}
+}
+
+func TestSendFeatureReportFailureKeepsNativeError(t *testing.T) {
+	originalControl, originalResult := windowsDeviceIoControl, windowsGetOverlappedResult
+
+	t.Cleanup(func() {
+		windowsDeviceIoControl, windowsGetOverlappedResult = originalControl, originalResult
+	})
+
+	for _, tc := range []struct {
+		name           string
+		submit, result error
+	}{
+		{"on submission", windows.ERROR_GEN_FAILURE, nil},
+		{"on completion", windows.ERROR_IO_PENDING, windows.ERROR_GEN_FAILURE},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			windowsDeviceIoControl = func(windows.Handle, uint32, *byte, uint32, *byte, uint32, *uint32, *windows.Overlapped) error {
+				return tc.submit
+			}
+			windowsGetOverlappedResult = func(windows.Handle, *windows.Overlapped, *uint32, bool) error {
+				return tc.result
+			}
+
+			device := &Device{hFile: 1, featureReportByteLength: 5}
+
+			err := device.SendFeatureReport([]byte{2, 7})
+			if !errors.Is(err, windows.ERROR_GEN_FAILURE) {
+				t.Fatalf("got %v, want ERROR_GEN_FAILURE", err)
+			}
+
+			// A program may ask for the code itself.
+			var errno windows.Errno
+			if !errors.As(err, &errno) || errno != windows.ERROR_GEN_FAILURE {
+				t.Errorf("error %v does not carry the Win32 code", err)
+			}
+		})
+	}
+}
+
 func TestParseWindowsUSBParent(t *testing.T) {
 	for _, tc := range []struct {
 		id             string
@@ -384,14 +552,16 @@ func TestParseWindowsUSBParent(t *testing.T) {
 }
 
 func TestCloseWaitsForPendingIO(t *testing.T) {
-	for _, op := range []string{"read", "write"} {
+	for _, op := range []string{"read", "write", "get feature", "send feature"} {
 		t.Run(op, func(t *testing.T) {
 			originalRead, originalWrite := windowsReadFile, windowsWriteFile
 			originalCancel, originalResult, originalClose := windowsCancelIoEx, windowsGetOverlappedResult, windowsCloseHandle
+			originalControl := windowsDeviceIoControl
 
 			t.Cleanup(func() {
 				windowsReadFile, windowsWriteFile = originalRead, originalWrite
 				windowsCancelIoEx, windowsGetOverlappedResult, windowsCloseHandle = originalCancel, originalResult, originalClose
+				windowsDeviceIoControl = originalControl
 			})
 
 			started := make(chan *windows.Overlapped, 1)
@@ -408,6 +578,9 @@ func TestCloseWaitsForPendingIO(t *testing.T) {
 				return windows.ERROR_IO_PENDING
 			}
 			windowsReadFile, windowsWriteFile = begin, begin
+			windowsDeviceIoControl = func(h windows.Handle, _ uint32, _ *byte, _ uint32, _ *byte, _ uint32, done *uint32, ov *windows.Overlapped) error {
+				return begin(h, nil, done, ov)
+			}
 			windowsGetOverlappedResult = func(windows.Handle, *windows.Overlapped, *uint32, bool) error {
 				<-drained
 				return windows.ERROR_OPERATION_ABORTED
@@ -426,11 +599,17 @@ func TestCloseWaitsForPendingIO(t *testing.T) {
 				return nil
 			}
 
-			device := &Device{hFile: 1, inputReportByteLength: 8, outputReportByteLength: 8, readTimeout: windows.INFINITE}
+			device := &Device{hFile: 1, inputReportByteLength: 8, outputReportByteLength: 8, featureReportByteLength: 8, readTimeout: windows.INFINITE}
 
 			run := device.Read
-			if op == "write" {
+
+			switch op {
+			case "write":
 				run = device.Write
+			case "get feature":
+				run = func(_ context.Context, p []byte) (int, error) { return device.GetFeatureReport(p) }
+			case "send feature":
+				run = func(_ context.Context, p []byte) (int, error) { return 0, device.SendFeatureReport(p) }
 			}
 
 			ioDone := make(chan error, 1)
