@@ -87,6 +87,8 @@ attached to that port later, so it can pair interfaces and follow a device
 that re-enumerates with other IDs, such as a firmware loader. The value is
 opaque and platform-specific; filter on it with `WithUSBLocation`.
 `InterfaceNbr` is the USB interface number, or `-1` when it is unknown.
+`ReleaseNbr` is the device release number (`bcdDevice` for USB), or `0` when it is
+unknown. On Linux it is available only for USB devices.
 `ParentDeviceID` is set on Windows only.
 
 Pass `DeviceInfo.Path` to `OpenPath` to get a device with `Read`, `Write`, `SendFeatureReport`, `GetFeatureReport`, and `Close`. Output and feature-report buffers begin with the report ID; use `0` for an unnumbered report. Higher-level framing, such as CTAPHID, is intentionally left to packages such as [`telesma-app/ctap`](https://github.com/telesma-app/ctap).

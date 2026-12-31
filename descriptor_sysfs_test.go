@@ -21,6 +21,7 @@ func sysfsFixture(t *testing.T, bus string) (usbPath, hidPath string) {
 		filepath.Join(usbPath, "uevent"):                        "DEVTYPE=usb_device\n",
 		filepath.Join(usbPath, "product"):                       "Actual USB product\n",
 		filepath.Join(usbPath, "manufacturer"):                  "Manufacturer\n",
+		filepath.Join(usbPath, "bcdDevice"):                     "0543\n",
 		filepath.Join(usbPath, "interface", "bInterfaceNumber"): "0a\n",
 		filepath.Join(hidPath, "uevent"):                        "HID_ID=" + bus + ":00001050:00000407\nHID_NAME=Synthetic HID name\nHID_UNIQ=not-a-serial\n",
 		filepath.Join(hidPath, "report_descriptor"):             "\x06\xd0\xf1\x09\x01",
@@ -87,6 +88,37 @@ func TestSysfsDoesNotUseBluetoothAdapterDescriptors(t *testing.T) {
 
 	if info.MfrStr != (Descriptor[string]{}) || info.ProductStr != (Descriptor[string]{}) || info.SerialNbr != (Descriptor[string]{}) {
 		t.Fatalf("used USB adapter or synthetic HID strings: %#v", info)
+	}
+}
+
+func TestSysfsReleaseNumber(t *testing.T) {
+	for name, tc := range map[string]struct {
+		bus, bcdDevice string
+		want           uint16
+	}{
+		"USB":                            {"0003", "0543\n", 0x0543},
+		"unreadable value":               {"0003", "x\n", 0},
+		"Bluetooth behind a USB adapter": {"0005", "0543\n", 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			usbPath, hidPath := sysfsFixture(t, tc.bus)
+			if err := os.WriteFile(filepath.Join(usbPath, "bcdDevice"), []byte(tc.bcdDevice), 0600); err != nil {
+				t.Fatal(err)
+			}
+
+			info, err := readLinuxDeviceInfo("/dev/hidraw-test", hidPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if info.ReleaseNbr != tc.want {
+				t.Errorf("release number = %#x, want %#x", info.ReleaseNbr, tc.want)
+			}
+
+			if !newEnumerateOptions([]EnumerateOption{WithReleaseNumber(tc.want)}).match(info) {
+				t.Errorf("WithReleaseNumber(%#x) does not match", tc.want)
+			}
+		})
 	}
 }
 

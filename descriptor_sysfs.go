@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -15,32 +16,12 @@ func readLinuxDeviceInfo(path, sysfsDevicePath string) (*DeviceInfo, error) {
 	info := &DeviceInfo{Path: path, InterfaceNbr: -1}
 
 	uevent, err := os.ReadFile(filepath.Join(sysfsDevicePath, "uevent"))
-
-	var usb bool
-
 	if err != nil {
-		info.HIDName = Descriptor[string]{Err: err}
-		info.HIDUnique = Descriptor[string]{Err: err}
-		info.VendorID = Descriptor[uint16]{Err: err}
-		info.ProductID = Descriptor[uint16]{Err: err}
-	} else {
-		usb = fillDeviceInfoFromUevent(info, uevent)
-	}
-
-	if usb {
-		interfacePath, usbPath, err := linuxUSBDevicePath(sysfsDevicePath)
-		if err != nil {
-			info.MfrStr = Descriptor[string]{Err: err}
-			info.ProductStr = Descriptor[string]{Err: err}
-			info.SerialNbr = Descriptor[string]{Err: err}
-			info.USBLocation = Descriptor[string]{Err: err}
-		} else if usbPath != "" {
-			info.MfrStr = readLinuxString(usbPath, "manufacturer")
-			info.ProductStr = readLinuxString(usbPath, "product")
-			info.SerialNbr = readLinuxString(usbPath, "serial")
-			info.USBLocation = Descriptor[string]{Value: new(usbPath)}
-			info.InterfaceNbr = readLinuxInterfaceNumber(interfacePath)
-		}
+		failedString, failedID := Descriptor[string]{Err: err}, Descriptor[uint16]{Err: err}
+		info.HIDName, info.HIDUnique = failedString, failedString
+		info.VendorID, info.ProductID = failedID, failedID
+	} else if fillDeviceInfoFromUevent(info, uevent) {
+		fillDeviceInfoFromUSB(info, sysfsDevicePath)
 	}
 
 	rawDescriptor, err := os.ReadFile(filepath.Join(sysfsDevicePath, "report_descriptor"))
@@ -51,6 +32,34 @@ func readLinuxDeviceInfo(path, sysfsDevicePath string) (*DeviceInfo, error) {
 	fillDeviceInfoUsage(info, rawDescriptor)
 
 	return info, nil
+}
+
+func fillDeviceInfoFromUSB(info *DeviceInfo, hidPath string) {
+	interfacePath, usbPath, err := linuxUSBDevicePath(hidPath)
+	if err != nil {
+		failed := Descriptor[string]{Err: err}
+		info.MfrStr, info.ProductStr, info.SerialNbr, info.USBLocation = failed, failed, failed, failed
+
+		return
+	}
+
+	if usbPath == "" {
+		return
+	}
+
+	info.MfrStr = readLinuxString(usbPath, "manufacturer")
+	info.ProductStr = readLinuxString(usbPath, "product")
+	info.SerialNbr = readLinuxString(usbPath, "serial")
+	info.USBLocation = Descriptor[string]{Value: new(usbPath)}
+
+	// These fields cannot carry an error, so a failed read keeps "unknown".
+	if n, err := readLinuxHex(usbPath, "bcdDevice", 16); err == nil {
+		info.ReleaseNbr = uint16(n)
+	}
+
+	if n, err := readLinuxHex(interfacePath, "bInterfaceNumber", 8); err == nil {
+		info.InterfaceNbr = int(n)
+	}
 }
 
 // Both paths are empty when the parent is not a USB device.
@@ -68,27 +77,20 @@ func linuxUSBDevicePath(hidPath string) (interfacePath, devicePath string, err e
 		return "", "", err
 	}
 
-	for _, line := range strings.Split(string(uevent), "\n") {
-		if line == "DEVTYPE=usb_device" {
-			return interfacePath, devicePath, nil
-		}
+	if !slices.Contains(strings.Split(string(uevent), "\n"), "DEVTYPE=usb_device") {
+		return "", "", nil
 	}
 
-	return "", "", nil
+	return interfacePath, devicePath, nil
 }
 
-func readLinuxInterfaceNumber(interfacePath string) int {
-	data, err := os.ReadFile(filepath.Join(interfacePath, "bInterfaceNumber"))
+func readLinuxHex(path, name string, bitSize int) (uint64, error) {
+	data, err := os.ReadFile(filepath.Join(path, name))
 	if err != nil {
-		return -1
+		return 0, err
 	}
 
-	n, err := strconv.ParseUint(strings.TrimSpace(string(data)), 16, 8)
-	if err != nil {
-		return -1
-	}
-
-	return int(n)
+	return strconv.ParseUint(strings.TrimSpace(string(data)), 16, bitSize)
 }
 
 func readLinuxString(path, name string) Descriptor[string] {
@@ -98,11 +100,7 @@ func readLinuxString(path, name string) Descriptor[string] {
 		return Descriptor[string]{}
 	}
 
-	if err != nil {
-		return Descriptor[string]{Err: err}
-	}
-
-	return Descriptor[string]{Value: new(strings.TrimSuffix(string(data), "\n"))}
+	return newDescriptor(strings.TrimSuffix(string(data), "\n"), err)
 }
 
 func fillDeviceInfoFromUevent(info *DeviceInfo, uevent []byte) (usb bool) {
@@ -138,11 +136,8 @@ func fillDeviceInfoFromUevent(info *DeviceInfo, uevent []byte) (usb bool) {
 
 func parseLinuxID(value string) Descriptor[uint16] {
 	n, err := strconv.ParseUint(value, 16, 16)
-	if err != nil {
-		return Descriptor[uint16]{Err: err}
-	}
 
-	return Descriptor[uint16]{Value: new(uint16(n))}
+	return newDescriptor(uint16(n), err)
 }
 
 // Usage 0 is valid on vendor pages, so stop at the first Collection rather

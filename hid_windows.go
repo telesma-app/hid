@@ -459,12 +459,7 @@ func fillWindowsDeviceInfo(deviceInfo *DeviceInfo, hFile windows.Handle) error {
 }
 
 func readWindowsString(handle windows.Handle, proc *windows.LazyProc) Descriptor[string] {
-	value, err := windowsGetString(handle, proc)
-	if err != nil {
-		return Descriptor[string]{Err: err}
-	}
-
-	return Descriptor[string]{Value: new(value)}
+	return newDescriptor(windowsGetString(handle, proc))
 }
 
 var (

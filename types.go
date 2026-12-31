@@ -8,6 +8,15 @@ type Descriptor[T any] struct {
 	Err   error `json:"-"`
 }
 
+// newDescriptor drops value on error: a non-nil Value means a successful read.
+func newDescriptor[T any](value T, err error) Descriptor[T] {
+	if err != nil {
+		return Descriptor[T]{Err: err}
+	}
+
+	return Descriptor[T]{Value: &value}
+}
+
 type DeviceInfo struct {
 	Path string // Platform-Specific Device Path
 	// VendorID and ProductID may be unavailable on macOS.
